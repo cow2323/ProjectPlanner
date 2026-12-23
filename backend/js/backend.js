@@ -81,9 +81,10 @@ const Backend = (() => {
     return row;
   };
 
-  const check = ({ data, error }) => {
-    // Unwraps a Supabase result: throws its error, otherwise returns its data.
-    if (error) throw error;
+  const check = ({ data, error, status }) => {
+    // Unwraps a Supabase result: throws its error, otherwise returns its data. The HTTP status goes on
+    // the error (0 = no reply), so Store can tell a lost connection from a rejected value.
+    if (error) throw Object.assign(error, { status: error.status || status || 0 });
     return data;
   };
 
@@ -112,6 +113,10 @@ const Backend = (() => {
     };
   };
 
+  // Who is logged in right now: an id, null when signed out, undefined until the library has said.
+  let currentUserId;
+  if (sb) sb.auth.onAuthStateChange((event, session) => { currentUserId = session && session.user ? session.user.id : null; });
+
   return {
     configured,
     problem: !hasKeys ? 'missing-keys' : !libLoaded ? 'library-not-loaded' : null,
@@ -124,6 +129,12 @@ const Backend = (() => {
         // Supabase advises not to call other Supabase methods synchronously inside this callback.
         setTimeout(() => fn(event, userInfo(session && session.user)), 0);
       });
+    },
+
+    userId() {
+      // Returns the current user's id. Store checks it before each request, so it changes at once,
+      // before onAuthChange listeners hear about it.
+      return currentUserId;
     },
 
     async signIn(provider) {
@@ -142,9 +153,10 @@ const Backend = (() => {
     /* ----- data ----- */
 
     async fetchAll() {
-      // Loads all of the signed-in user's projects and items.
+      // Loads all of the signed-in user's projects and items, and says whose they are.
+      const userId = currentUserId;
       const [projects, items] = await Promise.all([selectAll('projects'), selectAll('items')]);
-      return { projects: projects.map(rowToProject), items: items.map(rowToItem) };
+      return { projects: projects.map(rowToProject), items: items.map(rowToItem), userId };
     },
 
     async fetchShared(token) {
@@ -156,10 +168,12 @@ const Backend = (() => {
       return { project, items: (data.items || []).map(rowToItem) };
     },
 
-    async insertProject(p) {
-      // Saves a new project.
+    async insertProject(p, ownerId) {
+      // Saves a new project, or one brought back by undo. Naming the owner makes the database refuse
+      // it if someone else has logged in meanwhile.
       check(await sb.from('projects').insert({
-        id: p.id, name: p.name, ...notepadCols(p), created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
+        id: p.id, name: p.name, ...(ownerId ? { owner_id: ownerId } : {}),
+        ...(p.shareToken ? { share_token: p.shareToken } : {}), ...notepadCols(p), created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
       }));
     },
 
@@ -217,18 +231,11 @@ const Backend = (() => {
       }
     },
 
-    async upsertProject(p) {
-      // Re-create (or overwrite) a project, used when undoing a project delete.
-      check(await sb.from('projects').upsert({
-        id: p.id, name: p.name, share_token: p.shareToken || null, ...notepadCols(p),
-        created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
-      }));
-    },
-
     async upsertItems(items) {
-      // Re-create (or overwrite) items, used when undoing a delete. Must be ordered parents-first.
+      // Creates items or overwrites them, used when an earlier insert may already have arrived. Must be
+      // ordered parents-first. Always sends the icon, so one that was cleared since is cleared here too.
       for (let i = 0; i < items.length; i += 500) {
-        check(await sb.from('items').upsert(items.slice(i, i + 500).map(itemToRow)));
+        check(await sb.from('items').upsert(items.slice(i, i + 500).map((it) => ({ ...itemToRow(it), icon: it.icon || null }))));
       }
     },
 

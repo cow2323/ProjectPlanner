@@ -2,7 +2,7 @@
 import test, { before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { hasPostgres, startPostgres, lit } from '../helpers/postgres.js';
-import { known, read, ROOT } from '../helpers/project.js';
+import { read, ROOT } from '../helpers/project.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -139,15 +139,10 @@ describe('database rules', { skip: hasPostgres ? false : 'Postgres is not instal
     assert.equal(stored()[0].editedBy, 'Ben');
   });
 
-  test('a logged-in visitor can read a "People with link" section', () => {
+  test('anyone with the link can read a "People with link" section, logged in or not', () => {
+    // Intended: login is only needed to edit (decided by the owner on 2026-12-24).
     setNotepad(LINK);
     assert.equal(shared(BEN).project.notepad.length, 2);
-  });
-
-  // Asserts what README.md says ("must log in"). If reading without login turns out to be intended,
-  // change the README and reverse this test.
-  test('a logged-out visitor cannot read a "People with link" section', known('login is only enforced for editing'), () => {
-    setNotepad(LINK);
-    assert.ok(!JSON.stringify(shared(null)).includes('members only'), 'readable without logging in');
+    assert.equal(shared(null).project.notepad.length, 2);
   });
 });

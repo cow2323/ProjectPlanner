@@ -37,7 +37,8 @@ The backend never touches the DOM or calls `Notepad`, `FileTypes` or anything in
 | `configured`, `problem` | boolean; `'missing-keys'`, `'library-not-loaded'` or `null` |
 | `onAuthChange(fn)` | calls `fn(event, user)`; `user` is `{ id, email, name, avatar }` or `null` |
 | `signIn(provider)`, `signOut()` | promise; rejects on failure |
-| `fetchAll()` | promise of `{ projects, items }` |
+| `userId()` | current user's id, `null` when signed out, `undefined` until known |
+| `fetchAll()` | promise of `{ projects, items, userId }` |
 | `fetchShared(token)` | promise of `{ project, items }`, or `null` if the link is dead. `project.sharedNotepad` holds the shared blocks |
 | `fetchNotepad(projectId)` | promise of `{ blocks, rev }` |
 | `saveSharedSection(token, sectionId, blocks, baseRev, name)` | promise of `{ blocks, rev }`; rejects with `err.conflict === true` if someone saved first |
@@ -47,7 +48,8 @@ The backend never touches the DOM or calls `Notepad`, `FileTypes` or anything in
 ### `Store` (`backend/js/store.js`)
 
 Changes apply in memory at once, notify `onChange`, and save in the background. Save failures go to
-`onError`; they are not thrown to the caller.
+`onError(err)`; they are not thrown to the caller. `err.willRetry` is true if the save is tried again by
+itself, false if the user must change the value.
 
 | Group | Members |
 |---|---|

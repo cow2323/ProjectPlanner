@@ -16,8 +16,8 @@ Use cases include but not limited to:
 - **Accounts**: anyone can open the app. Creating a project asks you to log in with Google or
   GitHub, and your projects are saved to your account so you can reach them from any device.
 - **Share links**: from project settings (the gear next to the project name) you can create a
-  link that anyone can open to view the project read-only, without an account. Turning sharing
-  off makes the old link stop working.
+  link that anyone can open to view the project without an account. Visitors can't change anything
+  except notepad sections you share as "can edit". Turning sharing off makes the old link stop working.
 - **Projects**: create and switch between several projects. Rename, share and delete live in
   project settings.
 - **Files & folders**: add them one at a time (`+ File`, `+ Folder`) or paste a list of paths
@@ -30,7 +30,7 @@ Use cases include but not limited to:
   formatting toolbar (**B**, *I*, Heading, • List, ☐ To-do) and shortcuts (`# ` heading, `- ` list,
   `[] ` to-do). Each **heading starts a section** with its own sharing, set from the badge on the heading:
   🔒 *Private* (default), 🌐 *Share with anyone* (via the share link, no login; editors type their name) or
-  🔗 *People with link* (via the share link, must log in), each with **Can view** or **Can edit** (default).
+  🔗 *People with link* (via the share link; anyone can read it, but editing needs a login), each with **Can view** or **Can edit** (default).
   Text above the first heading is always private. Visitors see only shared sections; ticks and edits show
   who made them, and simultaneous edits are merged line by line, never overwritten. The database itself
   enforces the rules (see `save_shared_section` in `backend/supabase/schema.sql`).
@@ -58,7 +58,7 @@ First connect Supabase. **[SETUP.md](SETUP.md)** walks through it (about 15 minu
 There's no build step. Serve the folder with any static server:
 
 ```bash
-python3 -m http.server 5173
+python3 -m http.server 5173 --bind 127.0.0.1
 ```
 
 then open http://localhost:5173.

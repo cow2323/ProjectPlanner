@@ -1,7 +1,7 @@
 /*
  * Store: in-memory copy of the signed-in user's projects (or one shared project).
  * The UI reads from here synchronously. Every change is applied here first, then sent to
- * the backend in the background. Text edits are debounced so typing doesn't spam the server.
+ * the backend in the background (see "saving" below). Text edits wait for a pause in typing.
  *
  * Every user change is also recorded in an undo/redo history (see "history" below).
  *
@@ -25,7 +25,7 @@ const Store = (() => {
   const listeners = new Set();
   const errorListeners = new Set();
   let state = { projects: [], items: {}, activeProjectId: null };
-  let backend = null; // null = read-only / nothing to save to
+  let session = null; // what is saved where (see "saving"); null = read-only / nothing to save to
 
   const uid = () => {
     // Makes a random id for a new project, item or line.
@@ -49,98 +49,426 @@ const Store = (() => {
     listeners.add(fn);
   };
   const onError = (fn) => {
-    // Registers a function to call with the error when a background save fails.
+    // Registers a function to call with the error when a background save fails. A repeat of the same
+    // failure is not reported again. err.willRetry tells whether it is tried again by itself.
     errorListeners.add(fn);
   };
 
-  let pendingWrites = 0;
-  const persist = (fn) => {
-    // Fire-and-forget a backend call; report failures to the UI.
-    if (!backend) return;
-    const b = backend; // the connection at the time of the change, even if the user signs out meanwhile
-    pendingWrites++;
-    Promise.resolve()
-      .then(() => fn(b))
-      .catch((err) => {
-        console.error(err);
-        errorListeners.forEach((l) => l(err));
-      })
-      .finally(() => pendingWrites--);
+  /* ---------- saving ----------
+   *
+   * Changes are not queued as requests. For each project we remember what the database is known to
+   * hold, and a "pass" sends whatever differs from what is on screen, in an order the database
+   * accepts: project, notepad, new items (parents first), changed fields, deletes. So a retry always
+   * sends the newest values, and anything deleted meanwhile is simply not sent.
+   *
+   *   - One pass at a time per project; projects don't wait for each other.
+   *   - No reply or a server error: tried again after 1 s, 2 s, 4 s ... up to 30 s. The request may
+   *     have arrived all the same, so what it touched becomes "unsure" and is always sent again.
+   *   - Rejected by the database (such as a name that is too long): sending it again can't help, so
+   *     it waits, still unsaved, until the user changes that value. Everything else is still saved.
+   *   - Nothing is sent once a different user is logged in, or none.
+   *
+   * known = {
+   *   row,      // project fields in the database; undefined = never sent, null = unsure if it is there
+   *   items,    // itemId -> its fields in the database, or null = unsure. A missing field is unsure too
+   *   notepad,  // last page known to be in the database
+   *   tried,    // pages sent since then without getting a reply
+   *   refused,  // what was rejected -> the value (as JSON), so the same value isn't sent twice
+   *   stuck,    // rejected deletes, tried again after the next change to the project
+   * }
+   * lane = { timer, running, changed, urgent, due, failures, notBefore, parked }  // one per unsaved project
+   */
+
+  const PROJECT_FIELDS = ['name', 'shareToken', 'notes', 'todos', 'teamTodos', 'teamTickMode'];
+  const NEW_PROJECT = { notes: '', todos: [], teamTodos: [], teamTickMode: 'login' }; // the database's defaults
+  const ITEM_FIELDS = ['parentId', 'name', 'description', 'purpose', 'progress', 'icon'];
+  const RETRY_FIRST = 1000;
+  const RETRY_MAX = 30000;
+  const INSERT_BATCH = 500;
+  const DELETE_BATCH = 100; // ids travel in the address of the request, which can't be too long
+  const STOPPED = Symbol('stopped'); // thrown to end a pass whose session is over
+
+  const pickFields = (o, fields) => {
+    // Copies only the listed fields.
+    return Object.fromEntries(fields.map((k) => [k, o[k]]));
   };
 
-  /* ---------- debounced item updates ---------- */
-
-  const queued = new Map(); // itemId -> { patch, timer }
-
-  const queueItemUpdate = (id, patch) => {
-    // Collects edits to an item and saves them together once typing pauses.
-    if (!backend) return;
-    const q = queued.get(id) || { patch: {}, timer: null };
-    Object.assign(q.patch, patch);
-    clearTimeout(q.timer);
-    q.timer = setTimeout(() => flushItem(id), SAVE_DELAY);
-    queued.set(id, q);
+  const newKnown = (p = null, items = []) => {
+    // Describes what the database holds for a project; without arguments, nothing yet.
+    return {
+      row: p ? pickFields(p, PROJECT_FIELDS) : undefined,
+      items: new Map(items.map((i) => [i.id, pickFields(i, ITEM_FIELDS)])),
+      notepad: p && Array.isArray(p.notepadBlocks) ? p.notepadBlocks : [],
+      tried: [], refused: new Map(), stuck: new Set(),
+    };
   };
 
-  const flushItem = (id) => {
-    // Saves an item's queued edits now.
-    const q = queued.get(id);
-    if (!q) return;
-    clearTimeout(q.timer);
-    queued.delete(id);
-    const patch = q.patch;
-    persist((b) => b.updateItem(id, patch));
+  const newSession = (user) => {
+    // Starts saving for a user, taking the data just loaded as what the database holds.
+    const byProject = new Map(state.projects.map((p) => [p.id, []]));
+    Object.values(state.items).forEach((i) => byProject.get(i.projectId)?.push(i));
+    return {
+      user, lanes: new Map(), told: new Set(),
+      known: new Map(state.projects.map((p) => [p.id, newKnown(p, byProject.get(p.id))])),
+    };
   };
 
-  // Projects get the same treatment, for the notepad (typing notes would otherwise save per keystroke).
-  const projQueued = new Map(); // projectId -> { patch, timer }
-
-  const queueProjectUpdate = (id, patch) => {
-    // Collects edits to a project and saves them together once typing pauses.
-    if (!backend) return;
-    const q = projQueued.get(id) || { patch: {}, timer: null };
-    Object.assign(q.patch, patch);
-    clearTimeout(q.timer);
-    q.timer = setTimeout(() => flushProject(id), SAVE_DELAY);
-    projQueued.set(id, q);
+  const knownOf = (s, pid) => {
+    // Finds what the database holds for a project, starting a blank record for a new one.
+    if (!s.known.has(pid)) s.known.set(pid, newKnown());
+    return s.known.get(pid);
   };
 
-  const flushProject = (id) => {
-    // Saves a project's queued edits now.
-    const q = projQueued.get(id);
-    if (!q) return;
-    clearTimeout(q.timer);
-    projQueued.delete(id);
-    const patch = q.patch;
-    persist((b) => b.updateProject(id, patch));
+  const isLive = (s) => {
+    // Tells whether a session may still send: it is the current one and its user is still logged in.
+    if (s !== session) return false;
+    if (s.user === undefined) s.user = Backend.userId();
+    return s.user === Backend.userId();
+  };
+
+  const notify = (err, willRetry) => {
+    // Passes a save failure to the UI.
+    console.error(err);
+    err.willRetry = willRetry;
+    errorListeners.forEach((l) => l(err));
+  };
+
+  const touch = (pid, { typing = false } = {}) => {
+    // Call after changing a project or anything in it: saves it now, or once typing pauses.
+    if (!session) return;
+    const lane = session.lanes.get(pid) || { timer: null, running: false, changed: false, urgent: false, due: 0, failures: 0, notBefore: 0, parked: false };
+    session.lanes.set(pid, lane);
+    knownOf(session, pid).stuck.clear();
+    lane.changed = true;
+    lane.parked = false;
+    if (!typing) lane.urgent = true;
+    lane.due = lane.urgent ? 0 : Date.now() + SAVE_DELAY;
+    schedule(session, pid, lane);
+  };
+
+  const schedule = (s, pid, lane) => {
+    // Plans a project's next pass. While one is running this does nothing; it plans the next itself.
+    if (lane.running) return;
+    clearTimeout(lane.timer);
+    const wait = Math.max(lane.due, lane.notBefore) - Date.now();
+    if (wait > 0) {
+      lane.timer = setTimeout(() => runPass(s, pid, lane), wait);
+      return;
+    }
+    lane.running = true;
+    Promise.resolve().then(() => runPass(s, pid, lane)); // changes made in the same moment go together
+  };
+
+  const runPass = async (s, pid, lane) => {
+    // Sends a project's unsaved changes, then decides whether it is done, tries again or waits.
+    lane.running = true;
+    lane.changed = false;
+    lane.urgent = false;
+    const pass = { s, pid, known: knownOf(s, pid), failed: false, told: new Set() };
+    try {
+      await sendChanges(pass);
+    } catch (err) {
+      if (err !== STOPPED) giveNotice(pass, err, true);
+    }
+    lane.running = false;
+    if (!isLive(s)) {
+      lane.parked = true; // reset() follows and tells the user what was lost
+      return;
+    }
+    if (pass.failed) {
+      lane.notBefore = Date.now() + Math.min(RETRY_MAX, RETRY_FIRST * 2 ** lane.failures);
+      lane.failures++;
+      schedule(s, pid, lane);
+      return;
+    }
+    lane.failures = 0;
+    lane.notBefore = 0;
+    if (![...s.lanes.values()].some((l) => l.failures)) s.told.clear();
+    if (isSaved(pass)) {
+      s.lanes.delete(pid);
+      if (!findProject(pid)) s.known.delete(pid);
+    } else if (lane.changed) schedule(s, pid, lane);
+    else lane.parked = true; // only rejected values are left
+  };
+
+  const giveNotice = (pass, err, willRetry) => {
+    // Tells the user about a failure once: per outage if it is retried, else per pass.
+    if (willRetry) pass.failed = true;
+    const told = willRetry ? pass.s.told : pass.told;
+    if (told.has(err.message)) return;
+    told.add(err.message);
+    notify(err, willRetry);
+  };
+
+  const isDuplicate = (err) => {
+    // Tells whether an insert failed because the row is already there.
+    return err.code === '23505' || /duplicate key/i.test(err.message || '');
+  };
+
+  const isRejected = (err) => {
+    // Tells whether the database turned a request down for good, so sending it again can't help.
+    // Anything unrecognised counts as temporary, as does an expired login (401).
+    if (err.status === 401) return false;
+    return /^(22|23|42|P0|PGRST[12])/.test(err.code || '') || [400, 409, 413, 422].includes(err.status);
+  };
+
+  const send = async (pass, fn, { duplicateOk = false } = {}) => {
+    // Makes one request. Returns { ok, data }, or { ok: false } with "duplicate", or with "rejected"
+    // and "splittable" (one bad value may be to blame), or with "offline" (no reply at all).
+    if (!isLive(pass.s)) throw STOPPED;
+    let data;
+    let err = null;
+    try {
+      data = await fn(Backend);
+    } catch (e) {
+      err = e;
+    }
+    if (!isLive(pass.s)) throw STOPPED;
+    if (!err) return { ok: true, data };
+    if (duplicateOk && isDuplicate(err)) return { ok: false, duplicate: true };
+    const rejected = isRejected(err);
+    giveNotice(pass, err, !rejected);
+    return { ok: false, rejected, splittable: /^2[23]/.test(err.code || '') || [400, 409, 413, 422].includes(err.status), offline: !rejected && !err.status };
+  };
+
+  const wasRefused = (known, key, value) => {
+    // Tells whether the database already rejected exactly this value.
+    return known.refused.get(key) === JSON.stringify(value);
+  };
+
+  const sendChanges = async (pass) => {
+    // Sends everything unsaved in one project. A failure in one step doesn't stop the later ones,
+    // unless they depend on it.
+    const { pid, known } = pass;
+    if (!findProject(pid)) {
+      await sendProjectDelete(pass);
+      return;
+    }
+    if (!known.row && !(await sendNewProject(pass))) return;
+    const p = findProject(pid);
+    if (!p) return; // deleted meanwhile; the next pass handles it
+    await sendFields(pass, pid, known.row, p, PROJECT_FIELDS, (b, patch) => b.updateProject(pid, patch));
+    await sendNotepad(pass);
+    await sendNewItems(pass);
+    await sendItemChanges(pass);
+    await sendItemDeletes(pass);
+  };
+
+  const sendProjectDelete = async (pass) => {
+    // Deletes a project from the database, if it may be there.
+    const { pid, known } = pass;
+    if (known.row === undefined || known.stuck.has(pid)) return;
+    const res = await send(pass, (b) => b.deleteProject(pid));
+    if (res.ok) Object.assign(known, newKnown());
+    else if (res.rejected) known.stuck.add(pid);
+    else {
+      known.row = null;
+      known.items.forEach((_, id) => known.items.set(id, null));
+    }
+  };
+
+  const projectContent = (p) => {
+    // Everything a new project is saved with, for telling whether a rejected one has changed.
+    return [pickFields(p, PROJECT_FIELDS), p.notepadBlocks];
+  };
+
+  const sendNewProject = async (pass) => {
+    // Creates the project in the database. Returns true once it is there.
+    const { s, pid, known } = pass;
+    const p = findProject(pid);
+    const sent = { ...p };
+    if (wasRefused(known, pid, projectContent(sent))) return false;
+    const res = await send(pass, (b) => b.insertProject(sent, s.user), { duplicateOk: true });
+    if (res.ok) {
+      known.row = pickFields(sent, PROJECT_FIELDS);
+      known.notepad = sent.notepadBlocks || [];
+      known.tried = [];
+      p.notepadRev = 0; // a new row starts counting again
+    } else if (res.duplicate) {
+      // An earlier attempt got through. Its fields are sent again, but the notepad is merged as
+      // usual, because visitors may have edited it since.
+      known.row = { ...NEW_PROJECT };
+    } else if (res.rejected) {
+      known.refused.set(pid, JSON.stringify(projectContent(sent)));
+    } else {
+      known.row = null;
+      known.tried.push(sent.notepadBlocks || []);
+    }
+    return !!known.row;
+  };
+
+  const sendFields = async (pass, id, inDb, now, fields, update) => {
+    // Updates the fields of one row that differ from the database. If the database rejects several
+    // at once they are sent one by one, so only the bad one stays unsaved. Returns false when offline.
+    const { known } = pass;
+    const attempt = async (keys) => {
+      // Sends these fields with their current values.
+      const patch = pickFields(now, keys);
+      const res = await send(pass, (b) => update(b, { ...patch, updatedAt: now.updatedAt }));
+      if (res.ok) Object.assign(inDb, patch);
+      else if (res.rejected && res.splittable && keys.length > 1) {
+        for (const k of keys) if (!(await attempt([k]))) return false;
+      } else if (res.rejected) keys.forEach((k) => known.refused.set(`${id}.${k}`, JSON.stringify(patch[k])));
+      else keys.forEach((k) => delete inDb[k]);
+      return !res.offline;
+    };
+    const keys = fields.filter((k) => !same(inDb[k], now[k]) && !wasRefused(known, `${id}.${k}`, now[k]));
+    return keys.length ? attempt(keys) : true;
+  };
+
+  const pendingBlocks = (known, page) => {
+    // Works out the notepad edits not known to be saved, and returns a function that applies them to
+    // the latest page. Pages sent without a reply are compared too, in case one of them arrived.
+    const edits = [known.notepad, ...known.tried].map((from) => diffBlocks(from, page));
+    return (latest) => edits.reduce((blocks, states) => applyBlockStates(blocks, states, 'redo'), latest);
+  };
+
+  const notepadChanged = (known, p) => {
+    // Tells whether a project's notepad has edits that are not known to be saved.
+    return known.tried.length > 0 || diffBlocks(known.notepad, p.notepadBlocks || []).size > 0;
+  };
+
+  const sendNotepad = async (pass) => {
+    // Saves the notepad: applies only the changed lines onto the latest page in the database.
+    const { s, pid, known } = pass;
+    const p = findProject(pid);
+    if (!p || !notepadChanged(known, p)) return;
+    const sent = p.notepadBlocks || [];
+    if (wasRefused(known, `${pid}.notepad`, sent)) return;
+    const apply = pendingBlocks(known, sent);
+    const res = await send(pass, (b) => b.mutateNotepad(pid, (latest) => {
+      if (!isLive(s)) throw STOPPED; // the user changed between reading the page and saving it
+      return apply(latest);
+    }));
+    if (res.rejected) known.refused.set(`${pid}.notepad`, JSON.stringify(sent));
+    else if (!res.ok) {
+      if (!known.tried.some((t) => same(t, sent))) known.tried.push(sent);
+    } else {
+      known.tried = [];
+      if (res.data.rev <= (p.notepadRev || 0)) return; // a newer page was loaded meanwhile
+      known.notepad = res.data.blocks;
+      p.notepadRev = res.data.rev;
+      // Fold in anything typed while this save was on its way.
+      const merged = applyBlockStates(res.data.blocks, diffBlocks(sent, p.notepadBlocks || []), 'redo');
+      if (!same(merged, p.notepadBlocks)) {
+        p.notepadBlocks = merged;
+        emit();
+      }
+    }
+  };
+
+  const itemsOf = (pid) => {
+    // Lists a project's files and folders in no particular order.
+    return Object.values(state.items).filter((i) => i.projectId === pid);
+  };
+
+  const sendNewItems = async (pass) => {
+    // Creates the items that are not in the database, parents first. Items whose folder could not be
+    // created wait for it.
+    const { pid, known } = pass;
+    const attempt = async (ids) => {
+      // Creates these items in one request; if rejected, halves the list to find the bad ones.
+      const rows = [];
+      const inBatch = new Set();
+      for (const id of ids) {
+        const it = state.items[id];
+        if (!it || (it.parentId && !known.items.get(it.parentId) && !inBatch.has(it.parentId))) continue;
+        rows.push({ ...it });
+        inBatch.add(id);
+      }
+      if (!rows.length) return true;
+      let res = await send(pass, (b) => b.insertItems(rows), { duplicateOk: true });
+      if (res.duplicate) res = await send(pass, (b) => b.upsertItems(rows)); // an earlier attempt got through
+      if (res.ok) rows.forEach((i) => known.items.set(i.id, pickFields(i, ITEM_FIELDS)));
+      else if (res.rejected && res.splittable && rows.length > 1) {
+        const half = Math.ceil(rows.length / 2);
+        const sentIds = rows.map((i) => i.id);
+        return (await attempt(sentIds.slice(0, half))) && attempt(sentIds.slice(half));
+      } else if (res.rejected) rows.forEach((i) => known.refused.set(i.id, JSON.stringify(pickFields(i, ITEM_FIELDS))));
+      else rows.forEach((i) => known.items.set(i.id, null));
+      return res.ok || !!res.rejected;
+    };
+    const ids = itemsOf(pid)
+      .filter((i) => !known.items.get(i.id) && !wasRefused(known, i.id, pickFields(i, ITEM_FIELDS)))
+      .map((i) => ({ id: i.id, depth: depth(i.id) }))
+      .sort((a, b) => a.depth - b.depth)
+      .map((x) => x.id);
+    for (let i = 0; i < ids.length; i += INSERT_BATCH) {
+      if (!(await attempt(ids.slice(i, i + INSERT_BATCH)))) return;
+    }
+  };
+
+  const sendItemChanges = async (pass) => {
+    // Updates changed items. A move waits until the new folder is in the database.
+    const { pid, known } = pass;
+    for (const { id } of itemsOf(pid)) {
+      const it = state.items[id]; // may have been deleted during an earlier request
+      const inDb = known.items.get(id);
+      if (!it || !inDb) continue;
+      const fields = it.parentId && !known.items.get(it.parentId) ? ITEM_FIELDS.filter((k) => k !== 'parentId') : ITEM_FIELDS;
+      if (!(await sendFields(pass, id, inDb, it, fields, (b, patch) => b.updateItem(id, patch)))) return;
+    }
+  };
+
+  const sendItemDeletes = async (pass) => {
+    // Deletes items that are gone from the screen. The database deletes a folder's contents with it,
+    // so a folder waits while something that was moved out of it is still inside there.
+    const { pid, known } = pass;
+    const keep = new Set();
+    for (const { id } of itemsOf(pid)) {
+      const inDb = known.items.get(id);
+      if (!inDb) continue;
+      if (inDb.parentId === undefined) return; // a move got no reply, so its place is unsure
+      let up = inDb.parentId;
+      while (up && !keep.has(up)) {
+        keep.add(up);
+        up = (known.items.get(up) || {}).parentId;
+      }
+    }
+    const gone = new Set([...known.items.keys()].filter((id) => !state.items[id] && !keep.has(id) && !known.stuck.has(id)));
+    const top = [...gone].filter((id) => !gone.has((known.items.get(id) || {}).parentId));
+    for (let i = 0; i < top.length; i += DELETE_BATCH) {
+      const res = await send(pass, (b) => b.deleteItems(top.slice(i, i + DELETE_BATCH)));
+      if (res.ok) continue;
+      gone.forEach((id) => (res.rejected ? known.stuck.add(id) : known.items.set(id, null)));
+      return;
+    }
+    gone.forEach((id) => known.items.delete(id));
+  };
+
+  const isSaved = ({ pid, known }) => {
+    // Tells whether the database is known to hold exactly what is on screen for a project.
+    const p = findProject(pid);
+    if (!p) return known.row === undefined;
+    const matches = (inDb, now, fields) => !!inDb && fields.every((k) => same(inDb[k], now[k]));
+    return matches(known.row, p, PROJECT_FIELDS) && !notepadChanged(known, p)
+      && itemsOf(pid).every((i) => matches(known.items.get(i.id), i, ITEM_FIELDS))
+      && [...known.items.keys()].every((id) => state.items[id]);
   };
 
   const flushAll = () => {
-    // Sends every queued item, project and notepad edit now.
-    [...queued.keys()].forEach(flushItem);
-    [...projQueued.keys()].forEach(flushProject);
-    [...notepadQueued.keys()].forEach((pid) => flushNotepad(pid));
-  };
-
-  const dropQueued = (ids) => {
-    // Forgets queued edits for items that are being deleted.
-    ids.forEach((id) => {
-      const q = queued.get(id);
-      if (q) clearTimeout(q.timer);
-      queued.delete(id);
+    // Sends every unsaved change now, without waiting for typing to pause or for the next retry.
+    if (!session) return;
+    session.lanes.forEach((lane, pid) => {
+      if (lane.parked) return;
+      lane.due = 0;
+      lane.notBefore = 0;
+      lane.urgent = true;
+      schedule(session, pid, lane);
     });
   };
 
   const hasUnsaved = () => {
-    // Tells whether any edit is still queued or on its way to the database.
-    return queued.size > 0 || projQueued.size > 0 || notepadQueued.size > 0 || pendingWrites > 0;
+    // Tells whether any change is not known to be in the database: waiting, on its way, failed or rejected.
+    return !!session && session.lanes.size > 0;
   };
 
   const whenSaved = async (timeout = 4000) => {
-    // Send queued edits and wait (up to `timeout` ms) for in-flight saves to finish.
+    // Sends every change now and waits (up to `timeout` ms) for the saves, including retries. Doesn't
+    // wait for rejected values, which can't be saved until the user changes them.
     flushAll();
     const start = Date.now();
-    while (pendingWrites > 0 && Date.now() - start < timeout) {
+    while (session && [...session.lanes.values()].some((l) => !l.parked) && Date.now() - start < timeout) {
       await new Promise((r) => setTimeout(r, 100));
     }
   };
@@ -179,7 +507,7 @@ const Store = (() => {
 
   const commitChange = (ch) => {
     // Call after mutating: snapshots the result and pushes the change onto the undo stack.
-    if (!ch || !backend) return;
+    if (!ch || !session) return;
     ch.items.forEach((e, id) => (e.after = clone(state.items[id])));
     ch.projects.forEach((e, id) => (e.after = clone(findProject(id))));
 
@@ -224,7 +552,6 @@ const Store = (() => {
 
   const applyChange = (ch, side) => {
     // Moves the data to one side of a change ("undo" or "redo"), saves it, and returns what to select.
-    flushAll(); // so pending typing saves can't land after (and overwrite) the undo
     if (ch.notepad) return applyNotepadChange(ch, side);
     const now = Date.now();
     const pick = (e) => {
@@ -277,7 +604,6 @@ const Store = (() => {
     projDelete.forEach((pid) => {
       Object.values(state.items).forEach((i) => { if (i.projectId === pid) goneItems.add(i.id); });
     });
-    dropQueued([...goneItems]);
     goneItems.forEach((id) => delete state.items[id]);
     state.projects = state.projects.filter((p) => !projDelete.includes(p.id));
 
@@ -288,16 +614,7 @@ const Store = (() => {
     if (touchedProject && findProject(touchedProject)) state.activeProjectId = touchedProject;
     if (!findProject(state.activeProjectId)) state.activeProjectId = state.projects[0]?.id || null;
 
-    // Save, in an order the database accepts (projects before items, parents before children).
-    itemCreate.sort((a, b) => depth(a.id) - depth(b.id));
-    persist(async (b) => {
-      for (const p of projCreate) await b.upsertProject(p);
-      for (const [id, patch] of projUpdate) await b.updateProject(id, patch);
-      if (itemCreate.length) await b.upsertItems(itemCreate);
-      for (const [id, patch] of itemUpdate) await b.updateItem(id, patch);
-      if (itemDelete.length) await b.deleteItems(itemDelete);
-      for (const id of projDelete) await b.deleteProject(id);
-    });
+    new Set([...ch.projects.keys(), ...[...ch.items.values()].map((e) => (e.before || e.after).projectId)]).forEach((pid) => touch(pid));
 
     // Something worth selecting afterwards: the single item this change was about, if it still exists.
     const ids = [...ch.items.keys()];
@@ -325,8 +642,8 @@ const Store = (() => {
   const history = () => {
     // Describes what undo and redo would do next, for the buttons.
     return {
-      canUndo: !!backend && undoStack.length > 0,
-      canRedo: !!backend && redoStack.length > 0,
+      canUndo: !!session && undoStack.length > 0,
+      canRedo: !!session && redoStack.length > 0,
       undoLabel: undoStack[undoStack.length - 1]?.label || '',
       redoLabel: redoStack[redoStack.length - 1]?.label || '',
     };
@@ -334,16 +651,17 @@ const Store = (() => {
 
   /* ---------- loading ---------- */
 
-  const reset = ({ projects = [], items = [] } = {}, { writable = true, activeProjectId = null } = {}) => {
-    // Replace everything (after sign-in, or when opening a share link).
-    flushAll();
+  const reset = ({ projects = [], items = [], userId = Backend.userId() } = {}, { writable = true, activeProjectId = null } = {}) => {
+    // Replace everything (after sign-in, or when opening a share link). Nothing from before is sent
+    // after this, because someone else may be logged in; the user is told if that loses a change.
+    const lost = hasUnsaved();
+    if (session) session.lanes.forEach((lane) => clearTimeout(lane.timer));
     clearHistory();
     state = { projects: [...projects].sort((a, b) => a.createdAt - b.createdAt), items: {}, activeProjectId: null };
     items.forEach((i) => (state.items[i.id] = i));
-    notepadSynced.clear();
-    state.projects.forEach((p) => notepadSynced.set(p.id, Array.isArray(p.notepadBlocks) ? p.notepadBlocks : []));
     state.activeProjectId = findProject(activeProjectId) ? activeProjectId : state.projects[0]?.id || null;
-    backend = writable ? Backend : null;
+    session = writable ? newSession(userId) : null;
+    if (lost) notify(new Error('you were signed out before all of your latest changes were saved.'), false);
     emit();
   };
 
@@ -375,7 +693,7 @@ const Store = (() => {
     state.activeProjectId = p.id;
     commitChange(ch);
     emit();
-    persist((b) => b.insertProject(p));
+    touch(p.id);
     return p;
   };
 
@@ -389,8 +707,7 @@ const Store = (() => {
     Object.assign(p, patch, { updatedAt: Date.now() });
     commitChange(ch);
     emit();
-    if (debounce) queueProjectUpdate(id, { ...patch, updatedAt: p.updatedAt });
-    else persist((b) => b.updateProject(id, { ...patch, updatedAt: p.updatedAt }));
+    touch(id, { typing: debounce });
   };
 
   /* ---------- notepad: free-form notes + a to-do list per project ----------
@@ -463,19 +780,17 @@ const Store = (() => {
    * latest page on the server (with a revision check). Undo works the same way.
    */
 
-  const BLOCK_MAX = 600;
   const BLOCK_TYPES = new Set(['p', 'h', 'bullet', 'todo']);
   const SHARE_MODES = new Set(['private', 'anyone', 'link']);
   const same = (a, b) => {
     // Compares two plain values by content.
-    return JSON.stringify(a) === JSON.stringify(b);
+    return a === b || JSON.stringify(a) === JSON.stringify(b);
   };
-  const notepadSynced = new Map(); // projectId -> last page version known to be on the server
-  const notepadQueued = new Map(); // projectId -> timer
 
   const cleanBlocks = (blocks) => {
-    // Keeps only valid notepad lines and known fields, cut to the size limits.
-    return (Array.isArray(blocks) ? blocks : []).slice(0, BLOCK_MAX)
+    // Keeps only valid notepad lines and known fields, with long text cut. Never limit the number of
+    // lines here: a line missing from the result counts as deleted and is removed from the database.
+    return (Array.isArray(blocks) ? blocks : [])
       .filter((b) => b && BLOCK_TYPES.has(b.type))
       .map((b) => {
         const out = { id: String(b.id || uid()).slice(0, 64), type: b.type, html: String(b.html || '').slice(0, 4000) };
@@ -561,7 +876,7 @@ const Store = (() => {
     const states = diffBlocks(before, after);
     if (!states.size) return;
     p.notepadBlocks = after;
-    if (backend && record) {
+    if (session && record) {
       const key = coalesce ? `${pid}:notepad` : null;
       const last = undoStack[undoStack.length - 1];
       const now = Date.now();
@@ -580,38 +895,7 @@ const Store = (() => {
       }
     }
     emit();
-    queueNotepadSave(pid);
-  };
-
-  const queueNotepadSave = (pid, delay = SAVE_DELAY) => {
-    // Schedules a notepad save, restarting the wait if one is already scheduled.
-    if (!backend) return;
-    clearTimeout(notepadQueued.get(pid));
-    notepadQueued.set(pid, setTimeout(() => flushNotepad(pid), delay));
-  };
-
-  const flushNotepad = (pid) => {
-    // Saves the notepad now: applies only the changed lines onto the latest page in the database.
-    clearTimeout(notepadQueued.get(pid));
-    notepadQueued.delete(pid);
-    const p = findProject(pid);
-    if (!p) return;
-    const snapshot = Array.isArray(p.notepadBlocks) ? p.notepadBlocks : [];
-    const states = diffBlocks(notepadSynced.get(pid) || [], snapshot);
-    if (!states.size) return;
-    persist(async (b) => {
-      const res = await b.mutateNotepad(pid, (latest) => applyBlockStates(latest, states, 'redo'));
-      notepadSynced.set(pid, res.blocks);
-      p.notepadRev = res.rev;
-      // Fold in anything typed while this save was on its way.
-      const pending = diffBlocks(snapshot, p.notepadBlocks || []);
-      const merged = applyBlockStates(res.blocks, pending, 'redo');
-      if (!same(merged, p.notepadBlocks)) {
-        p.notepadBlocks = merged;
-        emit();
-      }
-      if (pending.size) queueNotepadSave(pid);
-    });
+    touch(pid, { typing: true });
   };
 
   const applyNotepadChange = (ch, side) => {
@@ -622,7 +906,7 @@ const Store = (() => {
     p.notepadBlocks = applyBlockStates(p.notepadBlocks || [], states, side);
     state.activeProjectId = pid;
     emit();
-    queueNotepadSave(pid, 0);
+    touch(pid);
     return { label: ch.label, itemId: null, projectId: pid };
   };
 
@@ -630,16 +914,18 @@ const Store = (() => {
     // A newer page from the server (polling). Local edits not yet saved are kept on top.
     const p = findProject(pid);
     if (!p || !Array.isArray(blocks) || rev == null || rev <= (p.notepadRev || 0)) return false;
-    const pending = diffBlocks(notepadSynced.get(pid) || [], p.notepadBlocks || []);
-    notepadSynced.set(pid, blocks);
+    const known = session ? knownOf(session, pid) : { notepad: p.notepadBlocks || [], tried: [] };
+    const pending = pendingBlocks(known, p.notepadBlocks || []);
+    known.notepad = blocks;
     p.notepadRev = rev;
-    p.notepadBlocks = applyBlockStates(blocks, pending, 'redo');
+    p.notepadBlocks = pending(blocks);
     emit();
     return true;
   };
 
   const setSharedNotepad = (pid, blocks, rev) => {
-    // Read-only copy (share link): replace the shared sections shown to a visitor.
+    // Share link: replace the shared sections shown to a visitor. This only updates the screen;
+    // visitors' edits are saved with Backend.saveSharedSection.
     const p = findProject(pid);
     if (!p) return;
     p.sharedNotepad = Array.isArray(blocks) ? blocks : [];
@@ -661,24 +947,19 @@ const Store = (() => {
   };
 
   const deleteProject = (id) => {
-    // Deletes a project with everything in it, and drops its queued saves.
+    // Deletes a project with everything in it. Edits to it that were not saved yet are not sent.
     const p = findProject(id);
     if (!p) return;
     const itemIds = Object.keys(state.items).filter((k) => state.items[k].projectId === id);
-    const pq = projQueued.get(id);
-    if (pq) { clearTimeout(pq.timer); projQueued.delete(id); }
-    clearTimeout(notepadQueued.get(id));
-    notepadQueued.delete(id);
     const ch = beginChange(`delete project “${p.name}”`);
     trackProject(ch, id);
     itemIds.forEach((k) => trackItem(ch, k));
-    dropQueued(itemIds);
     itemIds.forEach((k) => delete state.items[k]);
     state.projects = state.projects.filter((x) => x.id !== id);
     if (state.activeProjectId === id) state.activeProjectId = state.projects[0]?.id || null;
     commitChange(ch);
     emit();
-    persist((b) => b.deleteProject(id));
+    touch(id);
   };
 
   /* ---------- items ---------- */
@@ -719,7 +1000,7 @@ const Store = (() => {
     state.items[it.id] = it;
     commitChange(ch);
     emit();
-    persist((b) => b.insertItems([it]));
+    touch(projectId);
     return it;
   };
 
@@ -738,7 +1019,7 @@ const Store = (() => {
     Object.assign(it, patch, { updatedAt: Date.now() });
     commitChange(ch);
     emit();
-    queueItemUpdate(id, { ...patch, updatedAt: it.updatedAt });
+    touch(it.projectId, { typing: true });
   };
 
   const descendantIds = (id) => {
@@ -764,11 +1045,10 @@ const Store = (() => {
     const all = [id, ...descendantIds(id)];
     const ch = beginChange(`delete “${it.name}”`);
     all.forEach((d) => trackItem(ch, d));
-    dropQueued(all);
     all.forEach((d) => delete state.items[d]);
     commitChange(ch);
     emit();
-    persist((b) => b.deleteItems([id])); // the database cascades to the contents
+    touch(it.projectId);
   };
 
   const moveItem = (id, newParentId) => {
@@ -782,8 +1062,7 @@ const Store = (() => {
     it.updatedAt = Date.now();
     commitChange(ch);
     emit();
-    queueItemUpdate(id, { parentId: newParentId, updatedAt: it.updatedAt });
-    flushItem(id);
+    touch(it.projectId);
     return true;
   };
 
@@ -861,7 +1140,7 @@ const Store = (() => {
         if (!existing) {
           existing = newItem(projectId, pid, type, name);
           state.items[existing.id] = existing;
-          created.push(existing); // parents are always pushed before their children
+          created.push(existing);
         }
         pid = existing.id;
       });
@@ -871,7 +1150,7 @@ const Store = (() => {
       created.forEach((i) => ch.items.set(i.id, { before: null, after: null }));
       commitChange(ch);
       emit();
-      persist((b) => b.insertItems(created));
+      touch(projectId);
     }
     return created.length;
   };
@@ -919,9 +1198,9 @@ const Store = (() => {
     };
     p.notepadBlocks = cleanBlocks(data.project.notepadBlocks).map((b) => ({ ...b, id: uid() }));
     const idMap = {};
-    data.items.forEach((i) => (idMap[i.id] = uid()));
-    const items = data.items.map((i) => ({
-      id: idMap[i.id],
+    const newIds = data.items.map((i) => (idMap[i.id] = uid())); // one per item, even if ids repeat in the file
+    const items = data.items.map((i, n) => ({
+      id: newIds[n],
       projectId: p.id,
       parentId: i.parentId ? idMap[i.parentId] || null : null,
       type: i.type === 'dir' ? 'dir' : 'file',
@@ -933,7 +1212,7 @@ const Store = (() => {
       createdAt: Number(i.createdAt) || now,
       updatedAt: Number(i.updatedAt) || now,
     }));
-    // Parents must be saved before children.
+    // List parents before children. Items whose parents form a loop are left out.
     const ordered = [];
     const byParent = new Map();
     items.forEach((i) => {
@@ -955,10 +1234,7 @@ const Store = (() => {
     if (activate) state.activeProjectId = p.id;
     commitChange(ch);
     emit();
-    persist(async (b) => {
-      await b.insertProject(p);
-      await b.insertItems(ordered);
-    });
+    touch(p.id);
     return p;
   };
 

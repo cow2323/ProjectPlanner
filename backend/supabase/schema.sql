@@ -76,7 +76,7 @@ create policy "owners manage items in their projects" on public.items
   using (exists (select 1 from public.projects p where p.id = project_id and p.owner_id = auth.uid()))
   with check (exists (select 1 from public.projects p where p.id = project_id and p.owner_id = auth.uid()));
 
--- ---------- read-only share links ----------
+-- ---------- share links ----------
 -- Visitors never query the tables directly (RLS blocks them). Instead they call this function
 -- with the token from the link. It only returns the one project that token belongs to, so
 -- nobody can list or guess other projects.

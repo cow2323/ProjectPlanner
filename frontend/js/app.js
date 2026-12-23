@@ -423,7 +423,7 @@
         el('div', { class: 'summary-name' },
           el('h2', { class: 'summary-title', title: p.name }, p.name),
           editable() ? gearButton() : null,
-          editable() && p.shareToken ? el('span', { class: 'shared-pill', title: 'Anyone with the link can view' }, 'Shared') : null),
+          editable() && p.shareToken ? el('span', { class: 'shared-pill', title: 'Anyone with the link can view. Notepad sections marked “can edit” can be edited; some need a login' }, 'Shared') : null),
         el('div', { class: 'summary-progress' },
           meter(s.progress, 'meter-lg'),
           el('strong', { class: 'summary-pct' }, `${s.progress}%`))),
@@ -1119,7 +1119,7 @@
     if (!p.shareToken) {
       body.replaceChildren(
         el('h3', {}, 'Share this project'),
-        el('p', { class: 'muted' }, 'Create a link anyone can use to view this project. They don’t need an account, and they can’t make changes.'),
+        el('p', { class: 'muted' }, 'Create a link anyone can use to view this project without an account. They can edit only notepad sections marked “can edit”, and some of those need a login.'),
         el('div', { class: 'dialog-actions' },
           el('button', { type: 'button', class: 'btn ghost', 'data-close': true }, 'Cancel'),
           el('button', {
@@ -1132,7 +1132,7 @@
     const input = el('input', { type: 'text', readonly: true, value: url, class: 'share-url', onfocus: (e) => e.target.select() });
     body.replaceChildren(
       el('h3', {}, 'Share this project'),
-      el('p', { class: 'muted' }, 'Anyone with this link can view this project. They can’t make changes.'),
+      el('p', { class: 'muted' }, 'Anyone with this link can view this project. They can edit only notepad sections marked “can edit”, and some of those need a login.'),
       el('div', { class: 'share-row' },
         input,
         el('button', {

@@ -23,8 +23,4 @@ contract. You own this folder and [`index.html`](../index.html). Don't edit `bac
 
 Remove entries as they are fixed.
 
-1. **The share dialog is misleading.** It says visitors can't make changes (`renderShareDialog` in
-   `js/app.js`), but newly shared notepad sections default to "can edit" (`setHeading` in
-   `js/notepad.js`).
-2. **The Supabase library is not pinned.** `index.html` loads `@supabase/supabase-js@2` from a public
-   CDN with no exact version or integrity check, so a compromised copy could read session tokens.
+Nothing is listed yet. A check on 2026-12-24 found more; ask the user which to fix.

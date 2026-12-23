@@ -21,7 +21,8 @@ shows an "Almost ready: connect Supabase" screen.
 2. Paste the whole of [`backend/supabase/schema.sql`](backend/supabase/schema.sql) and click **Run**.
 
 This creates the `projects` and `items` tables and the security rules: people can only see and
-change their own projects, and share links are read-only.
+change their own projects, and share links let visitors change nothing except notepad sections
+the owner has shared as "can edit".
 
 ## 3. Tell Supabase where the app runs
 
@@ -58,7 +59,7 @@ can log in. Publish it when you're ready for anyone.
 ## 6. Try it
 
 ```bash
-python3 -m http.server 5173
+python3 -m http.server 5173 --bind 127.0.0.1
 ```
 
 Open http://localhost:5173, click **Create a new project**, and log in. If you had projects

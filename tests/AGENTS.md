@@ -15,13 +15,14 @@ Postgres (database rules). Without Chrome or Postgres, those tests are skipped, 
 | File | Covers |
 |---|---|
 | `backend/store.test.js` | Projects, items, undo, saving, notepad merging, import/export |
+| `backend/saving.test.js` | Failed saves: retries, lost replies, rejected values, account changes |
 | `backend/backend.test.js` | Login info, loading, conflicts, errors |
 | `backend/database.test.js` | The real `schema.sql` and migrations: who can see and change what |
 | `backend/keys.test.js` | The Supabase key rules in the root `AGENTS.md` |
-| `backend/known-problems.test.js` | Problems listed in `backend/AGENTS.md` |
+| `backend/known-problems.test.js` | Fixed problems from `backend/AGENTS.md` |
 | `frontend/owner.test.js` | Logged-out screens and everyday use when logged in |
 | `frontend/notepad.test.js` | Notepad editor and the share-link view |
-| `frontend/known-problems.test.js` | Problems listed in `frontend/AGENTS.md` |
+| `frontend/known-problems.test.js` | Fixed problems from `frontend/AGENTS.md` |
 
 ## How it works
 

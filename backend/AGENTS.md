@@ -42,35 +42,47 @@ Other browser storage, none of which logout clears:
 ## How requests are made
 
 1. An edit updates the in-memory copy in `store.js` and shows on screen immediately.
-2. Text edits wait 600 ms, then `persist()` saves in the background.
+2. `touch()` marks the project as unsaved. Text edits wait 600 ms for a pause in typing. A "pass" then
+   compares the project with what the database is known to hold and sends only the differences.
 3. `backend.js` sends the change through the Supabase library, which attaches the user's token.
 4. The database checks ownership with RLS. The client sends no owner filter, so RLS is what keeps
    users' data apart.
 
+**Failed saves** (details are in the "saving" comment in `store.js`):
+
+- Each project is saved separately, one request at a time: project, notepad, new items (parents
+  first), changed fields, deletes. There is no list of old requests, so a retry sends the newest values.
+- No reply or a server error: retried after 1 s, 2 s, 4 s ... up to every 30 s. The request may have
+  arrived anyway, so whatever it touched is sent again, even if the user has undone it since.
+- Rejected by the database (such as a name that is too long): not retried until the user changes that
+  value. It stays on screen and counts as unsaved; everything else is still saved.
+- `onError` gets one report per outage or rejection. `err.willRetry` tells which it is.
+- Unsaved changes are kept only in memory. Closing the tab loses them, after a warning.
+- Nothing is sent once the logged-in user differs from the one who loaded the data. `reset()` drops
+  what is left and reports it. New projects also name their owner, so RLS refuses a mix-up.
+
+To save a new kind of change, update `state`, then call `touch(projectId)`. A new project or item field
+must also be added to `PROJECT_FIELDS` or `ITEM_FIELDS`, or it is never saved.
+
 **Notepad saves** use a revision check: read the latest page, merge the changed blocks, and save only
-if `notepad_rev` has not moved. Conflicts are retried up to 6 times.
+if `notepad_rev` has not moved. Conflicts are retried up to 6 times, then like any failed save. There
+is no limit on the number of lines, because a line missing from a save counts as deleted. Text is cut
+to 4,000 characters per line.
 
 **Share-link visitors** have no table access when logged out. They use two database functions, both
 of which check the link's token:
 
-- `get_shared_project` returns the project, all its items and the shared notepad sections.
+- `get_shared_project` returns the project, all its items and the shared notepad sections. Anyone with
+  the link can read all of these without logging in, including "People with link" sections. This is
+  intended.
 - `save_shared_section` saves one section if it is shared with "can edit". "People with link" sections
-  require login; "Share with anyone" sections require only a typed name.
+  require login to edit; "Share with anyone" sections require only a typed name.
 
 **Sync:** only shared notepads refresh live, by polling every 15 seconds. Everything else needs a
 reload. There is no offline cache.
 
 ## Known problems
 
-As of 2026-12-23. Remove entries as they are fixed. UI problems are in
-[frontend/AGENTS.md](../frontend/AGENTS.md).
+Remove entries as they are fixed. UI problems are in [frontend/AGENTS.md](../frontend/AGENTS.md).
 
-1. **Failed saves are lost.** `flushItem` and `flushProject` in `js/store.js` remove an edit from the
-   queue before sending it, and nothing retries it. The user sees an error, the edit stays on screen,
-   and it disappears on reload. Notepad edits are less exposed: the next edit sends them again.
-2. **"People with link" sections can be read without logging in.** The README says login is required,
-   but the database enforces it only for editing. Ask the user which is intended before changing it.
-3. **Large notepads can lose content.** `cleanBlocks` in `js/store.js` keeps only the first 600 lines.
-   An owner's edit then deletes the rest from the database.
-4. **Comments call share links read-only.** The one in `js/config.js` is out of date: shared notepad
-   sections can be editable. `SETUP.md` says the same (coordinator's file).
+None.
