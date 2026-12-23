@@ -1,7 +1,15 @@
 # ProjectPlanner
 
 A to-do list for project management, organised as a file tree. Each file and folder is its own
-item: you don't open the files themselves, you describe them and track how close they are to done.
+item: you don't open the files themselves, you describe them and track how close they are to done. 
+THis project is perfect for teams and project management where collaberation over time and organisation can be a challenge. 
+Use cases include but not limited to:
+- Large scale Saas Solutions
+- Large scale code projects
+- Journal editing
+- Longer writing projects
+- Music Rehearsals / Sheet music
+- Mixing Project with many files
 
 ## What you can do
 
