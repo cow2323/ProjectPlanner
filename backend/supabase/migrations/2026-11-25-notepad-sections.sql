@@ -1,0 +1,170 @@
+-- ProjectPlanner: notepad with per-section sharing (each heading starts a section).
+
+alter table public.projects add column if not exists notepad_blocks jsonb not null default '[]'::jsonb check (jsonb_typeof(notepad_blocks) = 'array');
+alter table public.projects add column if not exists notepad_rev int not null default 0;
+
+-- The shared part of a notepad: every heading whose share is 'anyone' or 'link', plus the lines
+-- under it (up to the next heading). Private sections and lines above the first heading are left out.
+create or replace function public.shared_notepad(blocks jsonb)
+returns jsonb
+language sql
+immutable
+set search_path = public
+as $$
+  with b as (
+    select x.blk, x.ord,
+           max(case when x.blk->>'type' = 'h' then x.ord end) over (order by x.ord) as head_ord
+    from jsonb_array_elements(coalesce(blocks, '[]'::jsonb)) with ordinality as x(blk, ord)
+  ), h as (
+    select ord, blk from b where blk->>'type' = 'h'
+  )
+  select coalesce(jsonb_agg(b.blk order by b.ord), '[]'::jsonb)
+  from b join h on h.ord = b.head_ord
+  where coalesce(h.blk->>'share', 'private') in ('anyone', 'link');
+$$;
+revoke all on function public.shared_notepad(jsonb) from public;
+
+-- Share links return the project, its files and the shared notepad sections (never private ones).
+create or replace function public.get_shared_project(token uuid)
+returns json
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select json_build_object(
+    'project', json_build_object(
+      'id', p.id, 'name', p.name, 'created_at', p.created_at, 'updated_at', p.updated_at,
+      'notepad', public.shared_notepad(p.notepad_blocks), 'notepad_rev', p.notepad_rev
+    ),
+    'items', coalesce((select json_agg(i) from public.items i where i.project_id = p.id), '[]'::json)
+  )
+  from public.projects p
+  where p.share_token = token;
+$$;
+
+-- Visitors save one shared section through this function. It only replaces the lines of that one
+-- section, only if the section is shared with "can edit", only under its rule (logged in, or a
+-- typed name), and records who ticked each to-do and who edited the section.
+create or replace function public.save_shared_section(token uuid, section_id text, new_blocks jsonb, base_rev int, editor_name text default null)
+returns json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  p public.projects%rowtype;
+  head jsonb;
+  who text;
+  b jsonb;
+  nb jsonb;
+  old jsonb;
+  clean jsonb;
+  t text;
+  old_map jsonb := '{}'::jsonb;
+  outside_ids jsonb := '{}'::jsonb;
+  seen jsonb := '{}'::jsonb;
+  result jsonb := '[]'::jsonb;
+  cur_head text := null;
+begin
+  select * into p from public.projects where share_token = token for update;
+  if not found then
+    raise exception 'This link no longer works.';
+  end if;
+  if coalesce(p.notepad_rev, 0) <> coalesce(base_rev, -1) then
+    raise exception 'conflict: someone saved first';
+  end if;
+
+  select x into head from jsonb_array_elements(p.notepad_blocks) x
+   where x->>'id' = section_id and x->>'type' = 'h' limit 1;
+  if head is null then
+    raise exception 'That section no longer exists.';
+  end if;
+  if coalesce(head->>'share', 'private') not in ('anyone', 'link') then
+    raise exception 'That section isn''t shared.';
+  end if;
+  if coalesce(head->>'access', 'edit') <> 'edit' then
+    raise exception 'You can only view this section.';
+  end if;
+
+  if head->>'share' = 'link' then
+    if auth.uid() is null then
+      raise exception 'Log in to edit this section.';
+    end if;
+    select coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name',
+                    u.raw_user_meta_data->>'user_name', u.email, 'Someone')
+      into who from auth.users u where u.id = auth.uid();
+  else
+    who := left(nullif(btrim(coalesce(editor_name, '')), ''), 60);
+    if who is null then
+      raise exception 'Type your name to edit this section.';
+    end if;
+  end if;
+
+  if jsonb_typeof(new_blocks) <> 'array' or jsonb_array_length(new_blocks) > 300 then
+    raise exception 'That section is too long.';
+  end if;
+
+  -- The section's current lines (to keep who ticked what), and ids used elsewhere on the page.
+  for b in select value from jsonb_array_elements(p.notepad_blocks) loop
+    if b->>'type' = 'h' then cur_head := b->>'id'; end if;
+    if cur_head = section_id and b->>'type' <> 'h' then
+      old_map := old_map || jsonb_build_object(b->>'id', b);
+    else
+      outside_ids := outside_ids || jsonb_build_object(b->>'id', true);
+    end if;
+  end loop;
+
+  -- Rebuild the page with the new lines in place of the old ones.
+  cur_head := null;
+  for b in select value from jsonb_array_elements(p.notepad_blocks) loop
+    if b->>'type' = 'h' then
+      cur_head := b->>'id';
+      if cur_head = section_id then
+        result := result || jsonb_build_array(b || jsonb_build_object('editedBy', who, 'editedAt', now()));
+        for nb in select value from jsonb_array_elements(new_blocks) loop
+          t := nb->>'type';
+          if t is null or t not in ('p', 'bullet', 'todo') then
+            raise exception 'Only text, lists and to-dos can be added to a shared section.';
+          end if;
+          if coalesce(nb->>'id', '') = '' or outside_ids ? (nb->>'id') or seen ? (nb->>'id') then
+            raise exception 'Invalid line.';
+          end if;
+          seen := seen || jsonb_build_object(nb->>'id', true);
+          clean := jsonb_build_object('id', left(nb->>'id', 64), 'type', t, 'html', left(coalesce(nb->>'html', ''), 4000));
+          if t = 'todo' then
+            old := old_map -> (nb->>'id');
+            if coalesce(nb->'done' = 'true'::jsonb, false) then
+              if old is not null and coalesce(old->'done' = 'true'::jsonb, false) then
+                clean := clean || jsonb_build_object('done', true)
+                               || jsonb_strip_nulls(jsonb_build_object('doneBy', old->'doneBy', 'doneAt', old->'doneAt'));
+              else
+                clean := clean || jsonb_build_object('done', true, 'doneBy', who, 'doneAt', now());
+              end if;
+            else
+              clean := clean || jsonb_build_object('done', false);
+            end if;
+          end if;
+          result := result || jsonb_build_array(clean);
+        end loop;
+        continue;
+      end if;
+    end if;
+    if cur_head = section_id then
+      continue; -- the section's old lines are replaced above
+    end if;
+    result := result || jsonb_build_array(b);
+  end loop;
+
+  update public.projects set notepad_blocks = result, notepad_rev = coalesce(notepad_rev, 0) + 1 where id = p.id;
+  return json_build_object('notepad', public.shared_notepad(result), 'rev', coalesce(p.notepad_rev, 0) + 1);
+end;
+$$;
+
+revoke all on function public.save_shared_section(uuid, text, jsonb, int, text) from public;
+grant execute on function public.save_shared_section(uuid, text, jsonb, int, text) to anon, authenticated;
+
+-- The old team to-do tick function is replaced by shared sections.
+drop function if exists public.tick_shared_todo(uuid, text, boolean, text);
+
+notify pgrst, 'reload schema';

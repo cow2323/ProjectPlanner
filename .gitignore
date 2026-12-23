@@ -1,0 +1,11 @@
+# macOS folder settings
+.DS_Store
+
+# Secrets and personal settings (see "Supabase keys" in AGENTS.md)
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+
+node_modules/

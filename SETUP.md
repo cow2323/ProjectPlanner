@@ -1,0 +1,73 @@
+# Setting up login and cloud saving (Supabase)
+
+ProjectPlanner stores projects in [Supabase](https://supabase.com) and logs people in with
+Google or GitHub. This takes about 15 minutes, all on the free tier. Until it's done, the app
+shows an "Almost ready: connect Supabase" screen.
+
+## 1. Create a Supabase project
+
+1. Sign up at supabase.com and click **New project**. Pick a name, a database password (store it
+   somewhere safe; the app never needs it), and a region near you.
+2. When it's ready, copy these from the dashboard:
+   - the **Project URL**, e.g. `https://abcdefgh.supabase.co` (in the **Connect** dialog)
+   - the **publishable** key, which starts with `sb_publishable_` (in **Settings → API Keys**; create one
+     if there is none). **Never** a secret key (`sb_secret_`), and not the older `anon` or
+     `service_role` keys, which start with `eyJ`.
+3. Paste both into [`backend/js/config.js`](backend/js/config.js).
+
+## 2. Create the database tables
+
+1. In Supabase, open **SQL Editor → New query**.
+2. Paste the whole of [`backend/supabase/schema.sql`](backend/supabase/schema.sql) and click **Run**.
+
+This creates the `projects` and `items` tables and the security rules: people can only see and
+change their own projects, and share links are read-only.
+
+## 3. Tell Supabase where the app runs
+
+**Authentication → URL Configuration**:
+- **Site URL**: where the app lives, e.g. `http://localhost:5173` while developing
+  (later, your real address such as `https://planner.example.com`).
+- **Redirect URLs**: add the same address(es), e.g. `http://localhost:5173/**`.
+
+Login sends people back to these addresses, so it fails if the address isn't listed.
+
+## 4. Turn on GitHub login
+
+1. On GitHub: **Settings → Developer settings → OAuth Apps → New OAuth App**.
+   - Homepage URL: your Site URL.
+   - Authorization callback URL: `https://<your-project-ref>.supabase.co/auth/v1/callback`
+     (Supabase shows this exact URL on the GitHub provider page).
+2. Copy the **Client ID**, generate a **Client secret**.
+3. In Supabase: **Authentication → Sign In / Providers → GitHub** → enable it and paste both.
+
+## 5. Turn on Google login
+
+1. In [Google Cloud Console](https://console.cloud.google.com): create a project (or pick one),
+   then **APIs & Services → OAuth consent screen**. Choose *External* and fill in the app name
+   and your email.
+2. **APIs & Services → Credentials → Create credentials → OAuth client ID** → *Web application*.
+   - Authorized JavaScript origins: your Site URL.
+   - Authorized redirect URIs: `https://<your-project-ref>.supabase.co/auth/v1/callback`
+3. Copy the **Client ID** and **Client secret**.
+4. In Supabase: **Authentication → Sign In / Providers → Google** → enable it and paste both.
+
+While the Google consent screen is in *Testing* mode, only Google accounts you add as test users
+can log in. Publish it when you're ready for anyone.
+
+## 6. Try it
+
+```bash
+python3 -m http.server 5173
+```
+
+Open http://localhost:5173, click **Create a new project**, and log in. If you had projects
+saved in this browser from before accounts, a banner offers to move them into your account.
+The original copy is kept in the browser as a backup.
+
+## What's safe to commit
+
+- `backend/js/config.js`: yes. The URL and publishable key are designed to be public, and the database rules
+  decide what they can do.
+- Secret keys (`sb_secret_`), the older `service_role` key, the database password and OAuth client
+  secrets: never put these in the app or the repository. The full rule is in [AGENTS.md](AGENTS.md).

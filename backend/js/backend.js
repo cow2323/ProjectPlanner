@@ -1,0 +1,246 @@
+/*
+ * Backend: the only file that talks to Supabase (login + database).
+ * Converts between the app's camelCase objects and the database's snake_case rows.
+ */
+const Backend = (() => {
+  const cfg = window.PP_CONFIG || {};
+  const hasKeys = !!(cfg.supabaseUrl && cfg.supabaseAnonKey && !/YOUR-/.test(cfg.supabaseUrl + cfg.supabaseAnonKey));
+  const libLoaded = !!(window.supabase && window.supabase.createClient);
+  const configured = hasKeys && libLoaded;
+  const sb = configured ? window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey) : null;
+
+  const iso = (t) => {
+    // Turns a millisecond timestamp (or now, if there is none) into the text form the database uses.
+    return new Date(t || Date.now()).toISOString();
+  };
+  const ms = (s) => {
+    // Turns a database timestamp into milliseconds; a missing one counts as now.
+    return s ? Date.parse(s) : Date.now();
+  };
+
+  const rowToProject = (r) => {
+    // Converts a projects row into the project object the app uses, filling in missing columns.
+    return {
+      id: r.id, name: r.name, shareToken: r.share_token || null,
+      notes: r.notes || '', todos: Array.isArray(r.todos) ? r.todos : [],
+      teamTodos: Array.isArray(r.team_todos) ? r.team_todos : [],
+      teamTickMode: r.team_tick_mode === 'name' ? 'name' : 'login',
+      teamRev: r.team_rev || 0,
+      notepadBlocks: Array.isArray(r.notepad_blocks) ? r.notepad_blocks : [],
+      notepadRev: r.notepad_rev || 0,
+      createdAt: ms(r.created_at), updatedAt: ms(r.updated_at),
+    };
+  };
+
+  const notepadCols = (p) => {
+    // Notepad columns are only sent when they hold something, so saving keeps working on databases
+    // that haven't added them yet (see backend/supabase/schema.sql).
+    return {
+      ...(p.notes ? { notes: p.notes } : {}),
+      ...(p.todos && p.todos.length ? { todos: p.todos } : {}),
+      ...(p.teamTodos && p.teamTodos.length ? { team_todos: p.teamTodos } : {}),
+      ...(p.teamTickMode && p.teamTickMode !== 'login' ? { team_tick_mode: p.teamTickMode } : {}),
+      ...(p.notepadBlocks && p.notepadBlocks.length ? { notepad_blocks: p.notepadBlocks } : {}),
+    };
+  };
+
+  const rowToItem = (r) => {
+    // Converts an items row into the file/folder object the app uses.
+    return {
+      id: r.id, projectId: r.project_id, parentId: r.parent_id || null, type: r.type,
+      name: r.name, description: r.description || '', purpose: r.purpose || '',
+      progress: r.progress || 0, icon: r.icon || null, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at),
+    };
+  };
+
+  const itemToRow = (i) => {
+    // Converts a file/folder object into an items row.
+    return {
+      id: i.id, project_id: i.projectId, parent_id: i.parentId, type: i.type,
+      name: i.name, description: i.description, purpose: i.purpose, progress: i.progress,
+      // Only send `icon` when one was chosen, so saving still works on databases that
+      // haven't added the icon column yet (see backend/supabase/schema.sql).
+      ...(i.icon ? { icon: i.icon } : {}),
+      created_at: iso(i.createdAt), updated_at: iso(i.updatedAt),
+    };
+  };
+
+  const FIELD = {
+    parentId: 'parent_id', projectId: 'project_id', shareToken: 'share_token',
+    teamTodos: 'team_todos', teamTickMode: 'team_tick_mode', teamRev: 'team_rev',
+    notepadBlocks: 'notepad_blocks', notepadRev: 'notepad_rev',
+    createdAt: 'created_at', updatedAt: 'updated_at',
+  };
+  const patchToRow = (patch) => {
+    // Converts a partial project or item update into column names and database timestamps.
+    const row = {};
+    for (const [k, v] of Object.entries(patch)) {
+      const col = FIELD[k] || k;
+      row[col] = col.endsWith('_at') ? iso(v) : v;
+    }
+    return row;
+  };
+
+  const check = ({ data, error }) => {
+    // Unwraps a Supabase result: throws its error, otherwise returns its data.
+    if (error) throw error;
+    return data;
+  };
+
+  const selectAll = async (table) => {
+    // Supabase returns at most 1000 rows per request, so page through big tables.
+    const page = 1000;
+    let from = 0;
+    const out = [];
+    for (;;) {
+      const rows = check(await sb.from(table).select('*').order('created_at').range(from, from + page - 1));
+      out.push(...rows);
+      if (rows.length < page) return out;
+      from += page;
+    }
+  };
+
+  const userInfo = (u) => {
+    // Picks the id, email, name and avatar out of a Supabase user; null when signed out.
+    if (!u) return null;
+    const m = u.user_metadata || {};
+    return {
+      id: u.id,
+      email: u.email || '',
+      name: m.full_name || m.name || m.user_name || u.email || 'Account',
+      avatar: m.avatar_url || m.picture || '',
+    };
+  };
+
+  return {
+    configured,
+    problem: !hasKeys ? 'missing-keys' : !libLoaded ? 'library-not-loaded' : null,
+
+    /* ----- auth ----- */
+
+    onAuthChange(fn) {
+      // Calls fn(event, user) on load (INITIAL_SESSION) and whenever the user signs in or out.
+      sb.auth.onAuthStateChange((event, session) => {
+        // Supabase advises not to call other Supabase methods synchronously inside this callback.
+        setTimeout(() => fn(event, userInfo(session && session.user)), 0);
+      });
+    },
+
+    async signIn(provider) {
+      // Starts login with "google" or "github". The browser leaves the page and comes back to the same address.
+      check(await sb.auth.signInWithOAuth({
+        provider,
+        options: { redirectTo: location.origin + location.pathname + location.search },
+      }));
+    },
+
+    async signOut() {
+      // Ends the current login session.
+      check(await sb.auth.signOut());
+    },
+
+    /* ----- data ----- */
+
+    async fetchAll() {
+      // Loads all of the signed-in user's projects and items.
+      const [projects, items] = await Promise.all([selectAll('projects'), selectAll('items')]);
+      return { projects: projects.map(rowToProject), items: items.map(rowToItem) };
+    },
+
+    async fetchShared(token) {
+      // Loads the project behind a share link, or null if the link is dead.
+      const data = check(await sb.rpc('get_shared_project', { token }));
+      if (!data) return null;
+      const project = rowToProject(data.project);
+      project.sharedNotepad = Array.isArray(data.project.notepad) ? data.project.notepad : [];
+      return { project, items: (data.items || []).map(rowToItem) };
+    },
+
+    async insertProject(p) {
+      // Saves a new project.
+      check(await sb.from('projects').insert({
+        id: p.id, name: p.name, ...notepadCols(p), created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
+      }));
+    },
+
+    async mutateNotepad(projectId, fn) {
+      // Change the owner's notepad without overwriting visitors' edits: read the latest page and its
+      // revision, apply `fn`, and save only if nobody saved in between (otherwise retry).
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const cur = check(await sb.from('projects').select('notepad_blocks, notepad_rev').eq('id', projectId).single());
+        const next = fn(Array.isArray(cur.notepad_blocks) ? cur.notepad_blocks : []);
+        const rev = (cur.notepad_rev || 0) + 1;
+        const saved = check(await sb.from('projects')
+          .update({ notepad_blocks: next, notepad_rev: rev })
+          .eq('id', projectId).eq('notepad_rev', cur.notepad_rev || 0)
+          .select('notepad_rev'));
+        if (saved && saved.length) return { blocks: next, rev };
+      }
+      throw new Error('The notepad is busy (someone else is editing). Please try again.');
+    },
+
+    async fetchNotepad(projectId) {
+      // Loads the latest notepad and its revision number.
+      const r = check(await sb.from('projects').select('notepad_blocks, notepad_rev').eq('id', projectId).single());
+      return { blocks: Array.isArray(r.notepad_blocks) ? r.notepad_blocks : [], rev: r.notepad_rev || 0 };
+    },
+
+    async saveSharedSection(token, sectionId, blocks, baseRev, name) {
+      // A visitor saving one shared section through the share link. The database checks the
+      // section's rules (shared, can edit, login or name) and rejects stale revisions with 'conflict'.
+      const { data, error } = await sb.rpc('save_shared_section', {
+        token, section_id: sectionId, new_blocks: blocks, base_rev: baseRev, editor_name: name || null,
+      });
+      if (error) {
+        const err = new Error(error.message);
+        err.conflict = /conflict/i.test(error.message);
+        throw err;
+      }
+      return { blocks: Array.isArray(data.notepad) ? data.notepad : [], rev: data.rev || 0 };
+    },
+
+    async updateProject(id, patch) {
+      // Saves changed fields of one project.
+      check(await sb.from('projects').update(patchToRow(patch)).eq('id', id));
+    },
+
+    async deleteProject(id) {
+      // Deletes a project. The database deletes its items with it.
+      check(await sb.from('projects').delete().eq('id', id));
+    },
+
+    async insertItems(items) {
+      // Items must be ordered parents-first.
+      if (!items.length) return;
+      for (let i = 0; i < items.length; i += 500) {
+        check(await sb.from('items').insert(items.slice(i, i + 500).map(itemToRow)));
+      }
+    },
+
+    async upsertProject(p) {
+      // Re-create (or overwrite) a project, used when undoing a project delete.
+      check(await sb.from('projects').upsert({
+        id: p.id, name: p.name, share_token: p.shareToken || null, ...notepadCols(p),
+        created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
+      }));
+    },
+
+    async upsertItems(items) {
+      // Re-create (or overwrite) items, used when undoing a delete. Must be ordered parents-first.
+      for (let i = 0; i < items.length; i += 500) {
+        check(await sb.from('items').upsert(items.slice(i, i + 500).map(itemToRow)));
+      }
+    },
+
+    async updateItem(id, patch) {
+      // Saves changed fields of one item.
+      check(await sb.from('items').update(patchToRow(patch)).eq('id', id));
+    },
+
+    async deleteItems(ids) {
+      // Deleting a folder also deletes its contents (ON DELETE CASCADE).
+      if (!ids.length) return;
+      check(await sb.from('items').delete().in('id', ids));
+    },
+  };
+})();

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ProjectPlanner</title>
+  <link rel="stylesheet" href="frontend/css/styles.css" />
+</head>
+<body class="is-loading">
+  <header class="topbar">
+    <h1 class="brand"><a href="./" class="brand-link">ProjectPlanner</a></h1>
+    <div class="project-controls" id="projectControls">
+      <label class="visually-hidden" for="projectSelect">Project</label>
+      <select id="projectSelect" class="owner-only"></select>
+      <span class="divider owner-only"></span>
+      <button type="button" id="exportBtn" class="btn ghost">Export</button>
+      <button type="button" id="importBtn" class="btn ghost owner-only">Import</button>
+      <input type="file" id="importInput" accept=".json,application/json" hidden />
+    </div>
+    <div class="topbar-right">
+      <button type="button" id="newProjectBtn" class="btn primary">+ New project</button>
+      <button type="button" id="loginBtn" class="btn" hidden>Log in</button>
+      <button type="button" id="accountBtn" class="account-btn" aria-haspopup="menu" aria-expanded="false" hidden></button>
+    </div>
+  </header>
+
+  <!-- Read-only banner for share links -->
+  <div id="sharedBanner" class="banner" hidden>
+    <span id="sharedBannerText">You’re viewing a shared project. It’s read-only.</span>
+    <a href="./" class="btn ghost">Make your own projects →</a>
+  </div>
+
+  <!-- Offer to move projects that were saved in this browser before accounts existed -->
+  <div id="legacyBanner" class="banner banner-accent" hidden>
+    <span id="legacyText"></span>
+    <span class="banner-actions">
+      <button type="button" class="btn primary" id="legacyMoveBtn">Move to my account</button>
+      <button type="button" class="btn ghost" id="legacyDismissBtn">Not now</button>
+    </span>
+  </div>
+
+  <section id="loading" class="welcome">
+    <p class="muted">Loading…</p>
+  </section>
+
+  <!-- Blank state: no projects yet (signed in or not), bad share link, or missing setup -->
+  <section id="welcome" class="welcome" hidden>
+    <div class="welcome-card">
+      <div class="blank-project" aria-hidden="true">
+        <div class="blank-row w60"></div>
+        <div class="blank-row w40 indent"></div>
+        <div class="blank-row w50 indent"></div>
+        <div class="blank-row w30"></div>
+      </div>
+      <h2 id="welcomeTitle">Plan your project file by file</h2>
+      <p id="welcomeText">
+        Add the files and folders your project needs, describe what each one is and does,
+        and track how close each is to done. Folder and project progress add up automatically.
+      </p>
+      <div class="welcome-actions" id="welcomeActions">
+        <button type="button" class="btn primary" data-action="new-project">Create a new project</button>
+        <button type="button" class="btn ghost" data-action="import">Import a project</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="workspace" hidden>
+    <section class="summary" id="summary" aria-live="polite"></section>
+
+    <main class="layout">
+      <section class="tree-panel" aria-label="Files and folders">
+        <div class="tree-toolbar">
+          <div class="toolbar-group owner-only">
+            <span class="history-btns">
+              <button type="button" class="btn icon-btn" id="undoBtn" aria-label="Undo" disabled>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 2.5 6.5l3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 6.5h6.5a4 4 0 0 1 0 8H7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </button>
+              <button type="button" class="btn icon-btn" id="redoBtn" aria-label="Redo" disabled>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10.5 3.5 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 6.5H6.5a4 4 0 0 0 0 8H9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </button>
+            </span>
+            <button type="button" class="btn" id="addFileBtn" title="Add a file (inside the selected folder)">+ File</button>
+            <button type="button" class="btn" id="addDirBtn" title="Add a folder (inside the selected folder, otherwise at the project root)">+ Folder</button>
+            <button type="button" class="btn ghost" id="bulkBtn" title="Paste a list of paths">Paste paths…</button>
+          </div>
+          <div class="toolbar-group">
+            <input type="search" id="searchInput" placeholder="Search name or description…" aria-label="Search" />
+            <label class="check"><input type="checkbox" id="hideDone" /> Hide done</label>
+          </div>
+        </div>
+        <div id="tree" class="tree" role="tree" tabindex="0"></div>
+      </section>
+
+      <aside id="details" class="details-panel" aria-label="Details"></aside>
+    </main>
+  </div>
+
+  <!-- Log in -->
+  <dialog id="loginDialog">
+    <div class="dialog-body">
+      <h3 id="loginTitle">Log in to create a project</h3>
+      <p class="muted">Your projects are saved to your account so you can reach them from any device.</p>
+      <div class="login-buttons">
+        <button type="button" class="btn login-btn" data-provider="google">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.5a5.6 5.6 0 0 1-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.7z"/><path fill="#34A853" d="M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.1 0-5.8-2.1-6.7-5H1.3v3.1A12 12 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.3 14.3a7.2 7.2 0 0 1 0-4.6V6.6h-4a12 12 0 0 0 0 10.8z"/><path fill="#EA4335" d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4A12 12 0 0 0 1.3 6.6l4 3.1c.9-2.9 3.6-4.9 6.7-4.9z"/></svg>
+          Continue with Google
+        </button>
+        <button type="button" class="btn login-btn" data-provider="github">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5z"/></svg>
+          Continue with GitHub
+        </button>
+      </div>
+      <p class="login-error" id="loginError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Share link -->
+  <dialog id="shareDialog">
+    <div class="dialog-body" id="shareBody"></div>
+  </dialog>
+
+  <!-- Generic text prompt -->
+  <dialog id="textDialog">
+    <form method="dialog" class="dialog-body">
+      <h3 id="textDialogTitle">Name</h3>
+      <input type="text" id="textDialogInput" autocomplete="off" required maxlength="200" />
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary" value="ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Confirmation (used instead of window.confirm, which some browsers/embeds block) -->
+  <dialog id="confirmDialog">
+    <form method="dialog" class="dialog-body">
+      <h3 id="confirmTitle">Are you sure?</h3>
+      <p id="confirmMessage" class="muted confirm-message"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn danger-solid" value="ok" id="confirmOk">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Bulk add -->
+  <dialog id="bulkDialog">
+    <form method="dialog" class="dialog-body">
+      <h3>Paste paths</h3>
+      <p class="muted">
+        One path per line. End a line with <code>/</code> for a folder. Missing parent folders are
+        created for you. They'll be added inside <strong id="bulkTarget">the project root</strong>.
+      </p>
+      <textarea id="bulkInput" rows="10" spellcheck="false"
+        placeholder="src/&#10;src/index.js&#10;src/components/Button.js&#10;README.md"></textarea>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary" value="ok">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Project settings menu (opened by the gear next to the project name) -->
+  <div id="settingsMenu" class="menu" role="menu" aria-label="Project settings" hidden>
+    <div class="menu-heading">Project settings</div>
+    <button type="button" role="menuitem" class="menu-item" id="shareProjectBtn">Share link…</button>
+    <button type="button" role="menuitem" class="menu-item" id="renameProjectBtn">Rename project…</button>
+    <div class="menu-sep"></div>
+    <button type="button" role="menuitem" class="menu-item danger-text" id="deleteProjectBtn">Delete project…</button>
+  </div>
+
+  <!-- Account menu -->
+  <div id="accountMenu" class="menu" role="menu" aria-label="Account" hidden>
+    <div class="menu-account">
+      <strong id="accountName"></strong>
+      <span class="muted" id="accountEmail"></span>
+    </div>
+    <div class="menu-sep"></div>
+    <button type="button" role="menuitem" class="menu-item" id="signOutBtn">Sign out</button>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="backend/js/config.js"></script>
+  <script src="backend/js/backend.js"></script>
+  <script src="frontend/js/icons.js"></script>
+  <script src="backend/js/store.js"></script>
+  <script src="frontend/js/notepad.js"></script>
+  <script src="frontend/js/app.js"></script>
+</body>
+</html>
