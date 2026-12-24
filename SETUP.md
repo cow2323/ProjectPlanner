@@ -85,12 +85,15 @@ repository, and use:
 - **Framework preset**: None
 - **Build command**:
   ```bash
-  mkdir -p dist/frontend dist/backend && cp index.html dist/ && cp -R frontend/css frontend/js dist/frontend/ && cp -R backend/js dist/backend/
+  mkdir -p dist/frontend dist/backend && cp index.html privacy.html terms.html dist/ && cp -R frontend/css frontend/js dist/frontend/ && cp -R backend/js dist/backend/
   ```
 - **Build output directory**: `dist`
 
 The build command only copies the files the app needs, which keeps tests and notes off the site. If the
-app starts using files from another folder, add that folder to the command.
+app starts using files from another folder, or gets a new page, add it to the command.
+
+In the domain's **Caching → Configuration**, set **Browser Cache TTL** to **Respect Existing Headers**.
+Otherwise browsers can keep old files for hours after a deploy and mix them with new ones.
 
 To use your own domain, open the Pages project's **Custom domains** tab and add it there. If the domain
 is in the same Cloudflare account, Cloudflare creates the DNS record and HTTPS certificate itself.

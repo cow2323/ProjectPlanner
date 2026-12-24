@@ -567,6 +567,12 @@ button.np-share:hover { background: var(--hover); color: var(--text); }
 .legal li { margin: 6px 0; }
 .legal a { color: var(--accent); }
 
+/* ---------- links to those pages, on the home page and shared projects ---------- */
+
+.site-footer { flex: none; display: flex; justify-content: center; gap: 20px; padding: 10px 20px; font-size: 13px; }
+.site-footer a { color: var(--muted); }
+body:not(.read-only) #workspace:not([hidden]) ~ .site-footer { display: none; }
+
 /* ---------- narrow windows, tablets and phones ----------
    Keep these last, so they win over the rules above. Widths are about space, whatever the device;
    the touch block at the end is about fingers, whatever the width. */
