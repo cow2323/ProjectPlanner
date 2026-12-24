@@ -16,13 +16,14 @@ the data layer that runs in the browser (`js/`) plus the SQL (`supabase/`).
 |---|---|
 | [`js/backend.js`](js/backend.js) | The only file that talks to Supabase. Converts camelCase objects to snake_case rows. |
 | [`js/store.js`](js/store.js) | In-memory state, undo history, background saving. |
-| [`js/config.js`](js/config.js) | Supabase URL and publishable key. Follow "Supabase keys" in the root guide; never a secret key. |
+| [`js/config.js`](js/config.js) | Supabase URL, publishable key and Google client ID. Follow "Supabase keys" in the root guide; never a secret key. |
 | [`supabase/schema.sql`](supabase/schema.sql) | Tables, grants, row level security (RLS), share-link functions. |
 | [`supabase/migrations/`](supabase/migrations/) | Incremental database changes. |
 
 ## How user info is stored
 
-- **Login:** Google or GitHub OAuth only. The app never handles passwords.
+- **Login:** Google or GitHub only. Google normally gives the page a token, which `signInWithGoogle()`
+  passes to Supabase; GitHub, and Google's fallback, redirect through Supabase (`signIn()`). The app never handles passwords.
 - **Profile:** there is no profile table. `userInfo()` in `backend.js` takes the ID, email, name and
   avatar from the Supabase session. `frontend/js/app.js` keeps them in memory as `ui.user`.
 - **Session tokens:** `createClient` is called with no options, so the library's defaults apply. That

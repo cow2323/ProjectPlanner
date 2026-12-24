@@ -28,6 +28,16 @@ test('login returns to the page the user was on', async () => {
   assert.deepEqual(plain(fake.log[0].body), { provider: 'github', options: { redirectTo: 'http://localhost:5173/' } });
 });
 
+test('a Google token is passed on with its nonce, and a refusal is reported', async () => {
+  const { Backend, fake } = loadDataLayer();
+  assert.equal(Backend.googleClientId, null, 'without a client ID the app must use the other Google login');
+  await Backend.signInWithGoogle('token', 'nonce');
+  assert.deepEqual(plain(fake.log[0].body), { provider: 'google', token: 'token', nonce: 'nonce' });
+  assert.equal(Backend.userId(), 'g1');
+  fake.fail('auth.tokenResult', 1, { message: 'Bad ID token', code: 'bad_id_token', status: 400 });
+  await assert.rejects(Backend.signInWithGoogle('token', 'nonce'), { message: 'Bad ID token' });
+});
+
 test('loads more than 1000 items', async () => {
   const items = Array.from({ length: 2300 }, (_, i) => ({ id: `i${i}`, project_id: 'p', type: 'file', name: `f${i}`, created_at: new Date(i * 1000).toISOString() }));
   const { Backend } = loadDataLayer({ projects: [{ id: 'p', name: 'Big' }], items });

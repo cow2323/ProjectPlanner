@@ -133,6 +133,8 @@ const Backend = (() => {
 
     /* ----- auth ----- */
 
+    googleClientId: cfg.googleClientId || null, // null: Google's own button can't be used, so use signIn('google')
+
     onAuthChange(fn) {
       // Calls fn(event, user) on load (INITIAL_SESSION) and whenever the user signs in or out.
       sb.auth.onAuthStateChange((event, session) => {
@@ -153,6 +155,12 @@ const Backend = (() => {
         provider,
         options: { redirectTo: location.origin + location.pathname + location.search },
       }));
+    },
+
+    async signInWithGoogle(token, nonce) {
+      // Finishes a login made with Google's own button, without leaving the page; onAuthChange then reports
+      // the user. Google was given the SHA-256 hash of "nonce", so a stolen token can't be used elsewhere.
+      check(await sb.auth.signInWithIdToken({ provider: 'google', token, nonce }));
     },
 
     async signOut() {

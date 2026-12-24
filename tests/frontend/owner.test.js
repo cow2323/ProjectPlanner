@@ -1,10 +1,27 @@
 // Everyday use when logged in, and the logged-out screens.
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { hasChrome, browserSuite } from '../helpers/browser.js';
 import { owner, PROJECT, USER } from '../helpers/samples.js';
 
 const skip = hasChrome ? false : 'Google Chrome is not installed';
+const fakeGoogle = (page) => {
+  // Puts a stand-in for Google's sign-in library on the page. Its button logs in with the token "tok".
+  return page.eval(() => {
+    let config;
+    window.google = { accounts: { id: {
+      initialize(c) { config = c; window.googleConfig = c; },
+      renderButton(box) {
+        const b = document.createElement('button');
+        b.id = 'fakeGoogle';
+        b.textContent = 'Continue with Google';
+        b.onclick = () => config.callback({ credential: 'tok' });
+        box.append(b);
+      },
+    } } };
+  });
+};
 const names = (page) => {
   // Returns the file and folder names shown in the tree.
   return page.texts('#tree .row-name');
@@ -26,6 +43,50 @@ describe('logged out', { skip }, () => {
     await page.click('#loginBtn');
     await page.click('[data-provider="google"]');
     await page.waitFor(() => document.querySelector('#loginError').innerText.includes('simulated network failure'));
+  }));
+
+  test('Google’s own button logs in on the page and carries on', () => use({}, {}, async (page) => {
+    await fakeGoogle(page);
+    await page.click('#welcomeActions button', { text: 'Create a new project' });
+    await page.click('#fakeGoogle');
+    // The new project dialog opens by itself after logging in, in place of the login dialog.
+    await page.waitFor(() => document.querySelector('#textDialog').open && !document.querySelector('#loginDialog').open);
+    const sent = await page.eval(() => fake.log.find((r) => r.op === 'auth.signInWithIdToken').body);
+    assert.equal(sent.token, 'tok');
+    // Google must get the hash of the nonce that Supabase gets, or Supabase refuses the login.
+    assert.equal(await page.eval(() => window.googleConfig.nonce), createHash('sha256').update(sent.nonce).digest('hex'));
+    assert.match(await page.eval(() => window.googleConfig.client_id), /\.apps\.googleusercontent\.com$/);
+  }));
+
+  test('a refused Google login shows why and can be tried again', () => use({ fail: [['auth.tokenResult', 1]] }, {}, async (page) => {
+    await fakeGoogle(page);
+    await page.click('#loginBtn');
+    assert.equal(await page.visible('[data-provider="google"]'), false, 'two Google buttons are shown');
+    const first = await page.waitFor(() => window.googleConfig?.nonce);
+    await page.click('#fakeGoogle');
+    await page.waitFor(() => document.querySelector('#loginError').innerText.includes('simulated network failure'));
+    await page.waitFor((n) => window.googleConfig.nonce !== n, first);
+    await page.click('#fakeGoogle');
+    await page.waitFor(() => !document.querySelector('#loginDialog').open && !document.querySelector('#accountBtn').hidden);
+    assert.equal(await page.eval(() => fake.log.filter((r) => r.op === 'auth.signInWithIdToken').length), 2);
+  }));
+
+  test('while Supabase checks a Google login, the dialog says so', () => use({}, {}, async (page) => {
+    await fakeGoogle(page);
+    await page.eval(() => fake.hold('auth.tokenResult'));
+    await page.click('#loginBtn');
+    await page.click('#fakeGoogle');
+    await page.waitFor(() => document.querySelector('#loginStatus').innerText === 'Logging you in…');
+    assert.equal(await page.visible('.login-buttons'), false, 'the buttons can be pressed again');
+    await page.eval(() => fake.release('auth.tokenResult'));
+    await page.waitFor(() => !document.querySelector('#loginDialog').open);
+  }));
+
+  test('without Google’s library, login uses our own button', () => use({}, {}, async (page) => {
+    await page.click('#loginBtn'); // the test browser has no internet, so the library can't load
+    await page.click('[data-provider="google"]');
+    assert.equal(await page.waitFor(() => fake.log.find((r) => r.op === 'auth.signIn')?.body.provider), 'google');
+    assert.equal(await page.visible('#googleButton'), false);
   }));
 });
 

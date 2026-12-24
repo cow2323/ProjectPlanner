@@ -243,6 +243,102 @@
 
   /* ---------- login ---------- */
 
+  const rememberAfterLogin = () => {
+    // Keeps what the user was doing, for runAfterLogin to carry on with.
+    const { after } = $('#loginDialog').dataset;
+    if (after) sessionStorage.setItem(AFTER_LOGIN_KEY, after);
+  };
+
+  const loginFailed = (message) => {
+    // Forgets what the user was doing and shows what went wrong in the login dialog.
+    sessionStorage.removeItem(AFTER_LOGIN_KEY);
+    $('#loginError').textContent = message;
+    $('#loginError').hidden = false;
+  };
+
+  let googleLibrary = null; // promise of Google's sign-in library, null until needed or after a failure
+  const loadGoogleLibrary = () => {
+    // Loads Google's sign-in library, only once login is opened. Rejects if it is blocked or takes over 5 s.
+    googleLibrary ||= new Promise((resolve, reject) => {
+      const ready = () => {
+        // Hands over the library, or reports that the script did not bring it.
+        const id = window.google?.accounts?.id;
+        id ? resolve(id) : reject(new Error('Google’s sign-in library is missing'));
+      };
+      if (window.google?.accounts?.id) return ready();
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client?hl=en'; // in English, like the rest of the app
+      script.onload = ready;
+      script.onerror = () => reject(new Error('Google’s sign-in library could not be loaded'));
+      document.head.append(script);
+      setTimeout(() => reject(new Error('Google’s sign-in library took too long')), 5000);
+    }).catch((err) => {
+      googleLibrary = null; // try again next time
+      throw err;
+    });
+    return googleLibrary;
+  };
+
+  const sha256Hex = async (text) => {
+    // Returns the SHA-256 hash of some text in lowercase hexadecimal, the form Supabase compares with.
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  };
+
+  let googleTurn = 0; // only the newest showGoogleButton call may draw
+  const showGoogleButton = async () => {
+    // Shows Google's own button, which logs in without passing through Supabase's address. Our own
+    // button, which does pass through it, comes back if Google's can't be shown.
+    if (!Backend.googleClientId) return;
+    const turn = ++googleTurn;
+    const box = $('#googleButton');
+    const ours = $('#loginDialog [data-provider="google"]');
+    box.replaceChildren();
+    box.hidden = false;
+    ours.hidden = true;
+    try {
+      const google = await loadGoogleLibrary();
+      const nonce = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+      const hashedNonce = await sha256Hex(nonce);
+      if (turn !== googleTurn) return;
+      google.initialize({
+        client_id: Backend.googleClientId,
+        nonce: hashedNonce,
+        callback: ({ credential }) => finishGoogleLogin(credential, nonce),
+      });
+      google.renderButton(box, {
+        type: 'standard', size: 'large', text: 'continue_with', logo_alignment: 'center', locale: 'en',
+        theme: 'outline', // white in dark mode too: Google's black button blends into the dialog
+        width: Math.min(400, Math.floor(box.clientWidth)) || 300, // Google allows at most 400
+      });
+    } catch (err) {
+      if (turn !== googleTurn) return;
+      console.warn(err);
+      box.hidden = true;
+      ours.hidden = false;
+    }
+  };
+
+  const showLoggingIn = (on) => {
+    // Swaps the login buttons for "Logging you in…" while Supabase checks the login, which can take seconds.
+    $('#loginDialog .login-buttons').hidden = on;
+    $('#loginStatus').textContent = on ? 'Logging you in…' : '';
+  };
+
+  const finishGoogleLogin = async (token, nonce) => {
+    // Logs in with the token from Google's button. The dialog closes when the login is reported.
+    rememberAfterLogin();
+    $('#loginError').hidden = true;
+    showLoggingIn(true);
+    try {
+      await Backend.signInWithGoogle(token, nonce);
+    } catch (err) {
+      loginFailed(`Couldn’t log in: ${err.message}`);
+      showLoggingIn(false);
+      showGoogleButton(); // a new nonce for the next try
+    }
+  };
+
   const requireLogin = (afterAction, title = 'Log in to create a project') => {
     // Returns true if signed in; otherwise opens the login dialog and remembers what to do after.
     if (ui.user) return true;
@@ -253,21 +349,19 @@
     $('#loginTitle').textContent = title;
     $('#loginError').hidden = true;
     $('#loginDialog').dataset.after = afterAction || '';
+    showLoggingIn(false);
     $('#loginDialog').showModal();
+    showGoogleButton();
     return false;
   };
 
   document.querySelectorAll('#loginDialog [data-provider]').forEach((btn) =>
     btn.addEventListener('click', async () => {
-      const dlg = $('#loginDialog');
-      if (dlg.dataset.after) sessionStorage.setItem(AFTER_LOGIN_KEY, dlg.dataset.after);
+      rememberAfterLogin();
       try {
         await Backend.signIn(btn.dataset.provider); // navigates away to Google/GitHub
       } catch (err) {
-        sessionStorage.removeItem(AFTER_LOGIN_KEY);
-        const err$ = $('#loginError');
-        err$.textContent = `Couldn’t start login: ${err.message}`;
-        err$.hidden = false;
+        loginFailed(`Couldn’t start login: ${err.message}`);
       }
     }));
 
@@ -1582,6 +1676,7 @@
     Backend.onAuthChange((event, user) => {
       const prevId = ui.user && ui.user.id;
       ui.user = user;
+      if (user && $('#loginDialog').open) $('#loginDialog').close(); // logged in without leaving the page
       renderAccount();
 
       if (shareToken) {

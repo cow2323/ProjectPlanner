@@ -48,10 +48,16 @@ Login sends people back to these addresses, so it fails if the address isn't lis
    then **APIs & Services → OAuth consent screen**. Choose *External* and fill in the app name
    and your email.
 2. **APIs & Services → Credentials → Create credentials → OAuth client ID** → *Web application*.
-   - Authorized JavaScript origins: your Site URL.
+   - Authorized JavaScript origins: every address the app runs on, without a path. Google's button doesn't
+     work on an address that isn't listed. For this project:
+     `https://project-planner.io`, `https://www.project-planner.io`, `https://projectplanner-3fn.pages.dev`,
+     `http://localhost:5173` and `http://localhost`.
    - Authorized redirect URIs: `https://<your-project-ref>.supabase.co/auth/v1/callback`
 3. Copy the **Client ID** and **Client secret**.
 4. In Supabase: **Authentication → Sign In / Providers → Google** → enable it and paste both.
+5. Paste the **Client ID** (never the secret) into `googleClientId` in
+   [`backend/js/config.js`](backend/js/config.js). The app then shows Google's own button, so people see your
+   site's address when logging in, not Supabase's.
 
 While the Google consent screen is in *Testing* mode, only Google accounts you add as test users
 can log in. Publish it when you're ready for anyone.
@@ -97,7 +103,7 @@ Supabase's SQL Editor, oldest first.
 
 ## What's safe to commit
 
-- `backend/js/config.js`: yes. The URL and publishable key are designed to be public, and the database rules
+- `backend/js/config.js`: yes. The URL, publishable key and Google client ID are designed to be public, and the database rules
   decide what they can do.
 - Secret keys (`sb_secret_`), the older `service_role` key, the database password and OAuth client
   secrets: never put these in the app or the repository. The full rule is in [AGENTS.md](AGENTS.md).

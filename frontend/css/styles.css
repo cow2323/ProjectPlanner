@@ -164,6 +164,9 @@ body.read-only .owner-only { display: none !important; }
 .login-buttons { display: flex; flex-direction: column; gap: 8px; }
 .login-btn { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 9px 12px; font-weight: 550; }
 .login-btn svg { width: 18px; height: 18px; }
+.google-button { min-height: 40px; display: flex; justify-content: center; color-scheme: light; } /* light: no white box around it in dark mode */
+.login-status { margin: 0; text-align: center; }
+.login-status:empty { display: none; }
 .login-error { color: var(--danger); font-size: 13px; margin: 0; }
 .share-row { display: flex; gap: 8px; }
 .share-url { font-family: var(--mono); font-size: 12px !important; }

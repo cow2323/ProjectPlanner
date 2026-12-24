@@ -36,7 +36,9 @@ The backend never touches the DOM or calls `Notepad`, `FileTypes` or anything in
 |---|---|
 | `configured`, `problem` | boolean; `'missing-keys'`, `'library-not-loaded'` or `null` |
 | `onAuthChange(fn)` | calls `fn(event, user)`; `user` is `{ id, email, name, avatar }` or `null` |
-| `signIn(provider)`, `signOut()` | promise; rejects on failure |
+| `signIn(provider)`, `signOut()` | promise; rejects on failure. `signIn` leaves the page, through Supabase's address |
+| `googleClientId` | client ID for Google's own login button, or `null` if there is none |
+| `signInWithGoogle(token, nonce)` | promise; logs in on the page with a token from that button. Google gets the SHA-256 hash of `nonce` |
 | `userId()` | current user's id, `null` when signed out, `undefined` until known |
 | `fetchAll()` | promise of `{ projects, items, userId }` |
 | `fetchShared(token)` | promise of `{ project, items }`, or `null` if the link is dead. `project.sharedNotepad` holds the shared blocks |

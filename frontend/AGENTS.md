@@ -11,6 +11,13 @@ contract. You own this folder and [`index.html`](../index.html). Don't edit `bac
 | [`js/icons.js`](js/icons.js) | File types, icons and which extensions pick them |
 | [`css/styles.css`](css/styles.css) | Styling, light and dark mode |
 
+## Logging in with Google
+
+The login dialog shows Google's own button (`showGoogleButton`, `js/app.js`), so people don't see
+Supabase's address and the page doesn't reload. Its script loads only when the dialog opens. If it can't,
+our own button appears and uses `Backend.signIn('google')`, which does show that address. Google's button
+works only on addresses listed in Google Cloud (see step 5 in `SETUP.md`).
+
 ## Conventions
 
 - Plain scripts, one global per file. No modules, framework or build step.

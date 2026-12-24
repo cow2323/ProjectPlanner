@@ -10,6 +10,7 @@
  *   fake.hold(op)                keep back the reply to the next request, until fake.release(op)
  *   fake.before(op, fn)          run fn once, just before the next request of that kind
  *   fake.setUser(user)           sign in (or out, with null)
+ *   fake.googleUser              who a login with a Google token signs in
  *
  * Seed { showEmails: true } leaves out the masking of names, like a database without the 2026-12-24 migration.
  *
@@ -56,6 +57,7 @@
   };
 
   const fake = {
+    googleUser: { id: 'g1', email: 'gia@example.com', user_metadata: { full_name: 'Gia' } },
     tables: { projects: [], items: [] },
     log: [],
     user: seed.user || null,
@@ -344,6 +346,13 @@
             // Records a login attempt; it never leaves the page.
             fake.log.push({ op: 'auth.signIn', body: copy(args) });
             return request('auth.signInResult', undefined, undefined, () => ({ data: {}, error: null }));
+          },
+          async signInWithIdToken(args) {
+            // Records a login with a Google token and signs in fake.googleUser, unless a failure was requested.
+            fake.log.push({ op: 'auth.signInWithIdToken', body: copy(args) });
+            const { error } = await request('auth.tokenResult', undefined, undefined, () => ({ data: {}, error: null }));
+            if (!error) fake.setUser(fake.googleUser);
+            return { data: {}, error };
           },
           async signOut() {
             // Signs the user out, unless a failure was requested.
