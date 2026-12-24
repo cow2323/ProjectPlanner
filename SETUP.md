@@ -66,6 +66,31 @@ Open http://localhost:5173, click **Create a new project**, and log in. If you h
 saved in this browser from before accounts, a banner offers to move them into your account.
 The original copy is kept in the browser as a backup.
 
+## 7. Put it online (Cloudflare Pages)
+
+The live site is https://projectplanner-3fn.pages.dev. Cloudflare redeploys it on every push to
+`main`. It doesn't run the tests, so run `tests/run.sh` before pushing.
+
+To set it up again, create a Pages project in the Cloudflare dashboard, connect the GitHub
+repository, and use:
+
+- **Production branch**: `main`
+- **Framework preset**: None
+- **Build command**:
+  ```bash
+  mkdir -p dist/frontend dist/backend && cp index.html dist/ && cp -R frontend/css frontend/js dist/frontend/ && cp -R backend/js dist/backend/
+  ```
+- **Build output directory**: `dist`
+
+The build command only copies the files the app needs, which keeps tests and notes off the site. If the
+app starts using files from another folder, add that folder to the command.
+
+Then add the site's address in Supabase (step 3): set it as the **Site URL**, and add it to the
+**Redirect URLs** with `/**` on the end. Keep `http://localhost:5173/**` there for development.
+
+Pushing doesn't change the database. Run new files in `backend/supabase/migrations/` yourself in
+Supabase's SQL Editor, oldest first.
+
 ## What's safe to commit
 
 - `backend/js/config.js`: yes. The URL and publishable key are designed to be public, and the database rules
