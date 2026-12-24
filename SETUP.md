@@ -68,8 +68,9 @@ The original copy is kept in the browser as a backup.
 
 ## 7. Put it online (Cloudflare Pages)
 
-The live site is https://projectplanner-3fn.pages.dev. Cloudflare redeploys it on every push to
-`main`. It doesn't run the tests, so run `tests/run.sh` before pushing.
+The live site is https://project-planner.io (also reachable at
+https://www.project-planner.io and https://projectplanner-3fn.pages.dev).
+Cloudflare redeploys it on every push to `main`. It doesn't run the tests, so run `tests/run.sh` before pushing.
 
 To set it up again, create a Pages project in the Cloudflare dashboard, connect the GitHub
 repository, and use:
@@ -85,8 +86,11 @@ repository, and use:
 The build command only copies the files the app needs, which keeps tests and notes off the site. If the
 app starts using files from another folder, add that folder to the command.
 
-Then add the site's address in Supabase (step 3): set it as the **Site URL**, and add it to the
-**Redirect URLs** with `/**` on the end. Keep `http://localhost:5173/**` there for development.
+To use your own domain, open the Pages project's **Custom domains** tab and add it there. If the domain
+is in the same Cloudflare account, Cloudflare creates the DNS record and HTTPS certificate itself.
+
+Then add the site's address in Supabase (step 3): set your main address as the **Site URL**, and add every
+address people can log in from to the **Redirect URLs** with `/**` on the end. Keep `http://localhost:5173/**` there for development.
 
 Pushing doesn't change the database. Run new files in `backend/supabase/migrations/` yourself in
 Supabase's SQL Editor, oldest first.
