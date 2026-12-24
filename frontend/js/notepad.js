@@ -8,6 +8,8 @@
  *
  *   Notepad.render(panel, project, ctx)        the owner's editor
  *   Notepad.renderShared(panel, project, ctx)  what share-link visitors see (and may edit)
+ * Both return { projectId, sync }. Call sync() when newer lines arrive while someone is typing: it
+ * updates what is on screen without losing their text or cursor.
  */
 const Notepad = (() => {
   const PLACEHOLDER = {
@@ -97,6 +99,44 @@ const Notepad = (() => {
     return out;
   };
 
+  const publicName = (name) => {
+    // Returns a name that is safe to show to others, or '' if it is missing or an email address.
+    // Accounts without a name use their email as one.
+    return /\S@\S/.test(name || '') ? '' : name || '';
+  };
+
+  /* ---------- comparing and arranging ---------- */
+
+  const sameLine = (a, b) => {
+    // Compares two blocks by content. The database returns fields in another order, so that is ignored.
+    const text = (x) => JSON.stringify(Object.entries(x).filter(([, v]) => v !== undefined).sort(([p], [q]) => (p < q ? -1 : 1)));
+    return a === b || (!!a && !!b && text(a) === text(b));
+  };
+
+  const sameLines = (a, b) => {
+    // Tells whether two lists hold the same lines in the same order.
+    return a.length === b.length && a.every((x, i) => sameLine(x, b[i]));
+  };
+
+  const arrange = (parent, nodes) => {
+    // Makes "nodes" the children of an element, in order. The child with the cursor is never taken out
+    // of the page, because that would lose the cursor.
+    const wanted = nodes.filter(Boolean);
+    [...parent.childNodes].forEach((n) => { if (!wanted.includes(n)) n.remove(); });
+    let at = parent.firstChild;
+    for (const n of wanted) {
+      if (n !== at && n.contains(document.activeElement)) {
+        while (at && at !== n) {
+          const next = at.nextSibling;
+          at.remove(); // goes back in below, after the child with the cursor
+          at = next;
+        }
+      }
+      if (n === at) at = at.nextSibling;
+      else parent.insertBefore(n, at);
+    }
+  };
+
   /* ---------- caret helpers ---------- */
 
   const caretEdge = (el, edge) => {
@@ -138,6 +178,40 @@ const Notepad = (() => {
     s.addRange(r);
   };
 
+  const selectionIn = (el) => {
+    // Returns the selected range in an element as [from, to] character positions, or null.
+    const s = getSelection();
+    if (!s.rangeCount || !el.contains(s.anchorNode) || !el.contains(s.focusNode)) return null;
+    return [[s.anchorNode, s.anchorOffset], [s.focusNode, s.focusOffset]].map(([node, offset]) => {
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      r.setEnd(node, offset);
+      return r.toString().length;
+    });
+  };
+
+  const movedPosition = (pos, before, after) => {
+    // Finds where a character position ends up when a line's text changes around it.
+    const max = Math.min(before.length, after.length);
+    let start = 0;
+    while (start < max && before[start] === after[start]) start++;
+    let end = 0;
+    while (end < max - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+    if (pos <= start) return pos;
+    if (pos >= before.length - end) return after.length - (before.length - pos);
+    return Math.min(pos, after.length - end);
+  };
+
+  const restoreSelection = (el, [from, to]) => {
+    // Selects a range of character positions in an element and gives it the cursor.
+    placeCaret(el, to);
+    if (from === to) return;
+    const s = getSelection();
+    const end = [s.focusNode, s.focusOffset];
+    placeCaret(el, from);
+    s.setBaseAndExtent(s.anchorNode, s.anchorOffset, ...end);
+  };
+
   /* ---------- the editor ---------- */
 
   const makeEditor = (opts) => {
@@ -150,9 +224,16 @@ const Notepad = (() => {
     //   headingExtra(block) → Node,  // e.g. the share badge on a heading
     //   doneByName(blockId) → name|null,  // who is ticking (shown on shared to-dos)
     //   onFocus(editor),
+    //   removesPrivacy(blockId) → bool,   // would removing this heading show its lines to visitors?
     // }
     const { el } = opts.ctx;
-    const st = { blocks: clone(opts.blocks.length ? opts.blocks : [{ id: newId(), type: 'p', html: '' }]), last: null };
+    // base: the lines as last seen outside the editor; what differs from it was changed in here.
+    // filler: id of the empty line shown when there are no lines, until something is typed.
+    const st = { blocks: clone(opts.blocks), base: clone(opts.blocks), last: null, filler: null, composing: false };
+    if (!st.blocks.length) {
+      st.filler = newId();
+      st.blocks = [{ id: st.filler, type: 'p', html: '' }];
+    }
     const root = el('div', { class: 'np-editor' });
 
     const indexOf = (id) => {
@@ -164,10 +245,16 @@ const Notepad = (() => {
       return root.querySelector(`[data-block="${id}"] .np-text`);
     };
 
+    const report = (how) => {
+      // Passes the current lines on to be saved.
+      st.filler = null;
+      opts.onChange(clone(st.blocks), how);
+    };
+
     const commit = (blocks, { focus = null, label = 'edit notepad', coalesce = false, redraw = true } = {}) => {
       // Replaces the blocks, reports the change and redraws, optionally moving the cursor.
       st.blocks = blocks.length ? blocks : [{ id: newId(), type: 'p', html: '' }];
-      opts.onChange(clone(st.blocks), { label, coalesce });
+      report({ label, coalesce });
       if (redraw) draw(focus);
     };
 
@@ -185,11 +272,25 @@ const Notepad = (() => {
       return nb;
     };
 
-    const setType = (type) => {
-      // Changes the current line's type; choosing the same type again makes it plain text.
+    const askThenSetType = async (b, type) => {
+      // Asks before removing a heading that keeps its lines private, then puts the cursor back.
+      const text = textOf(b.id);
+      const at = (text && selectionIn(text)) || [0, 0];
+      const ok = await opts.ctx.confirm('Make this section visible to visitors?',
+        'This heading keeps the section private. Without it, its lines join the shared section above, and anyone with the share link can read them.',
+        'Remove heading');
+      if (!root.isConnected) return;
+      if (ok) setType(type, { id: b.id, confirmed: true });
+      if (textOf(b.id)) restoreSelection(textOf(b.id), at);
+    };
+
+    const setType = (type, { id = st.last, confirmed = false } = {}) => {
+      // Changes a line's type (by default the current line); choosing the same type again makes it plain
+      // text. Asks first if that would show private lines to visitors.
       if (type === 'h' && !opts.allowHeadings) return;
-      const i = indexOf(st.last);
+      const i = indexOf(id);
       if (i < 0) {
+        if (confirmed) return; // the heading is gone already
         const nb = asType({ id: newId(), type: 'p', html: '' }, type);
         const blocks = clone(st.blocks);
         const last = blocks[blocks.length - 1];
@@ -199,6 +300,11 @@ const Notepad = (() => {
         return;
       }
       const b = st.blocks[i];
+      if (confirmed && b.type !== 'h') return;
+      if (b.type === 'h' && !confirmed && opts.removesPrivacy && opts.removesPrivacy(b.id)) {
+        askThenSetType(b, type);
+        return;
+      }
       const next = b.type === type ? 'p' : type;
       const blocks = clone(st.blocks);
       blocks[i] = asType(b, next);
@@ -325,11 +431,11 @@ const Notepad = (() => {
       body.append(text);
       if (b.type === 'todo' && b.done && b.doneBy) {
         body.append(el('span', { class: 'todo-meta', title: b.doneAt ? new Date(b.doneAt).toLocaleString() : '' },
-          `✓ ${b.doneBy}${b.doneAt ? ` · ${opts.ctx.timeAgo(Date.parse(b.doneAt))}` : ''}`));
+          `✓ ${publicName(b.doneBy) || 'Someone'}${b.doneAt ? ` · ${opts.ctx.timeAgo(Date.parse(b.doneAt))}` : ''}`));
       }
       if (b.type === 'h' && b.editedBy) {
         body.append(el('span', { class: 'todo-meta np-edited' },
-          `Edited by ${b.editedBy}${b.editedAt ? ` · ${opts.ctx.timeAgo(Date.parse(b.editedAt))}` : ''}`));
+          `Edited by ${publicName(b.editedBy) || 'Someone'}${b.editedAt ? ` · ${opts.ctx.timeAgo(Date.parse(b.editedAt))}` : ''}`));
       }
       row.append(body);
       if (b.type === 'h' && opts.headingExtra) row.append(opts.headingExtra(b));
@@ -349,6 +455,37 @@ const Notepad = (() => {
       if (focus) placeCaret(textOf(focus.id), focus.pos);
     };
 
+    const sync = (latest) => {
+      // Takes in newer lines from outside, keeping what was changed in here and the cursor. Only rows
+      // that changed are redrawn.
+      const old = new Map(st.blocks.map((b) => [b.id, b]));
+      const focused = document.activeElement && root.contains(document.activeElement)
+        ? document.activeElement.closest('.np-block') : null;
+      const focusId = focused && focused.dataset.block;
+      let next = Store.mergeBlocks(st.base, st.blocks, latest);
+      if (next.length > 1 && focusId !== st.filler) next = next.filter((b) => b.id !== st.filler);
+      st.base = clone(latest);
+      if (!next.length) {
+        st.filler = newId();
+        next = [{ id: st.filler, type: 'p', html: '' }];
+      }
+      if (sameLines(next, st.blocks)) return;
+      const above = st.blocks.slice(0, Math.max(0, indexOf(focusId))).reverse().map((b) => b.id);
+      st.blocks = next;
+      const text = focused && focused.querySelector('.np-text');
+      const sel = text && text === document.activeElement ? selectionIn(text) : null;
+      const rows = new Map([...root.children].map((r) => [r.dataset.block, r]));
+      arrange(root, next.map((b) => {
+        // Keeps a row that is still right, and one where a character is being composed.
+        const row = rows.get(b.id);
+        return row && (sameLine(old.get(b.id), b) || (st.composing && row === focused)) ? row : blockEl(b);
+      }));
+      if (!sel || focused.isConnected) return;
+      const now = textOf(focusId);
+      if (now) restoreSelection(now, sel.map((pos) => movedPosition(pos, text.textContent, now.textContent)));
+      else placeCaret(textOf(above.find((id) => indexOf(id) >= 0) || next[0].id), 'end'); // the line was deleted
+    };
+
     const blockFor = (target) => {
       // Finds the block an element belongs to, or null.
       const row = target.closest('.np-block');
@@ -360,12 +497,14 @@ const Notepad = (() => {
       if (b) st.last = b.id;
       if (opts.onFocus) opts.onFocus(api);
     });
+    root.addEventListener('compositionstart', () => { st.composing = true; });
+    root.addEventListener('compositionend', () => { st.composing = false; });
     root.addEventListener('input', (e) => {
       if (!e.target.classList.contains('np-text')) return;
       const b = blockFor(e.target);
       if (!b || shortcut(b, e.target)) return;
       b.html = cleanHtml(e.target.innerHTML);
-      opts.onChange(clone(st.blocks), { label: 'edit notepad', coalesce: true });
+      report({ label: 'edit notepad', coalesce: true });
     });
     root.addEventListener('keydown', (e) => {
       if (!e.target.classList.contains('np-text')) return;
@@ -401,7 +540,11 @@ const Notepad = (() => {
     });
 
     const api = {
-      root, draw, setType, inline, commit,
+      root, draw, setType, inline, commit, sync,
+      rebase: () => {
+        // Tells the editor that everything in it is now known outside.
+        st.base = clone(st.blocks);
+      },
       blocks: () => {
         // Returns the current blocks.
         return st.blocks;
@@ -498,7 +641,8 @@ const Notepad = (() => {
   document.addEventListener('keydown', (e) => { if (menuEl && e.key === 'Escape') closeShareMenu(); });
 
   const render = (panel, p, ctx) => {
-    // Draws the owner's notepad, first converting old-style notes if there are any.
+    // Draws the owner's notepad, first converting old-style notes if there are any. ctx also has
+    // userName(), confirm(title, message, okLabel) and openShareDialog().
     const { el } = ctx;
     closeShareMenu();
     const doc = docFrom(p);
@@ -572,7 +716,14 @@ const Notepad = (() => {
       headingExtra: shareBadge,
       doneByName: (id) => {
         // Names who ticks a to-do, in shared sections only.
-        return isShared(headingFor(editor.blocks(), id)) ? ctx.userName() || 'You' : null;
+        return isShared(headingFor(editor.blocks(), id)) ? ctx.userName() || 'Owner' : null;
+      },
+      removesPrivacy: (id) => {
+        // Tells whether this heading keeps lines with text out of a shared section above it.
+        const secs = sections(editor.blocks());
+        const i = secs.findIndex((s) => s.head && s.head.id === id);
+        if (i < 1 || isShared(secs[i].head) || !isShared(secs[i - 1].head)) return false;
+        return [secs[i].head, ...secs[i].blocks].some((b) => plain(b.html).trim());
       },
     });
 
@@ -600,25 +751,38 @@ const Notepad = (() => {
       editor.root,
       el('p', { class: 'notepad-foot muted' },
         'Each heading starts a section; use its 🔒 badge to share it through the project’s share link. Text above the first heading is always private. Shortcuts: “# ” heading, “- ” list, “[] ” to-do.')));
+    return {
+      projectId: p.id,
+      sync: (latest) => {
+        // Shows the project's newest notepad lines.
+        editor.sync(latest.notepadBlocks || []);
+        refreshCounts();
+      },
+    };
   };
 
   /* ---------- share-link view ---------- */
 
   const renderShared = (panel, p, ctx) => {
-    // ctx = { el, timeAgo, toast, user, name, setName(name), login(), saveSection(headId, blocks) }
+    // Draws the shared sections for a visitor. ctx = { el, timeAgo, toast, user, name, setName(name),
+    // login(), saveSection(headId, blocks), discard(headId),
+    // sections() → [{ head, blocks, problem }] } where "problem" says why this visitor's text can't be saved.
     const { el } = ctx;
-    const secs = sections(Array.isArray(p.sharedNotepad) ? p.sharedNotepad : []).filter((s) => s.head);
     let active = null;
-    const editors = [];
-    const needsName = secs.some((s) => s.head.access === 'edit' && s.head.share === 'anyone');
+    let bar = null;
+    let nameRow = null;
+    const views = new Map(); // headId -> { head, wrap, editor }
 
-    const nameRow = needsName ? el('label', { class: 'field np-name' },
-      el('span', { class: 'field-label' }, 'Your name (shown on your edits)'),
-      el('input', {
-        type: 'text', maxlength: '60', autocomplete: 'name', placeholder: 'Type your name to edit',
-        value: ctx.name || '',
-        onchange: (e) => ctx.setName(e.target.value.trim()),
-      })) : null;
+    const nameField = () => {
+      // Builds the box where visitors type their name.
+      return el('label', { class: 'field np-name' },
+        el('span', { class: 'field-label' }, 'Your name (shown on your edits)'),
+        el('input', {
+          type: 'text', maxlength: '60', autocomplete: 'name', placeholder: 'Type your name to edit',
+          value: ctx.name || '',
+          onchange: (e) => ctx.setName(e.target.value.trim()),
+        }));
+    };
 
     const staticBlock = (b) => {
       // Builds a read-only row for one block.
@@ -630,62 +794,103 @@ const Notepad = (() => {
       t.innerHTML = cleanHtml(b.html);
       body.append(t);
       if (b.type === 'todo' && b.done && b.doneBy) {
-        body.append(el('span', { class: 'todo-meta' }, `✓ ${b.doneBy}${b.doneAt ? ` · ${ctx.timeAgo(Date.parse(b.doneAt))}` : ''}`));
+        body.append(el('span', { class: 'todo-meta' }, `✓ ${publicName(b.doneBy) || 'Someone'}${b.doneAt ? ` · ${ctx.timeAgo(Date.parse(b.doneAt))}` : ''}`));
       }
       row.append(body);
       return row;
     };
 
-    const sectionEl = (s) => {
-      // Builds one shared section, editable if its rules and this visitor allow it.
-      const h = s.head;
+    const sectionEditor = (view, blocks) => {
+      // Builds the editor for one section.
+      const ed = makeEditor({
+        ctx, blocks, allowHeadings: false,
+        onChange: (next) => {
+          ctx.saveSection(view.head.id, next);
+          ed.rebase(); // the app keeps the edit until it is saved
+        },
+        doneByName: () => {
+          // Names the visitor who ticks a to-do.
+          return view.head.share === 'link' ? publicName(ctx.user && ctx.user.name) || 'Someone' : ctx.name;
+        },
+        onFocus: (e) => { active = e; },
+      });
+      return ed;
+    };
+
+    const sectionEl = ({ head: h, blocks, problem }) => {
+      // Builds or updates one shared section, editable if its rules and this visitor allow it.
+      const view = views.get(h.id) || { wrap: el('section', { class: 'np-section', 'data-section': h.id }), editor: null };
+      views.set(h.id, view);
+      view.head = h;
       const canEditRule = h.access === 'edit';
       const needLogin = canEditRule && h.share === 'link' && !ctx.user;
       const needName = canEditRule && h.share === 'anyone' && !ctx.name;
       const editable = canEditRule && !needLogin && !needName;
       const title = el('div', { class: 'np-sec-title' });
       title.innerHTML = cleanHtml(h.html) || 'Untitled section';
-      const head = el('div', { class: 'np-sec-head' },
+      const parts = [el('div', { class: 'np-sec-head' },
         title,
         el('span', { class: `np-share np-share-${h.share}`, title: SHARE[h.share].hint },
           el('span', { 'aria-hidden': 'true' }, SHARE[h.share].icon),
-          el('span', { class: 'np-share-label' }, canEditRule ? 'Can edit' : 'View only')));
-      const wrap = el('section', { class: 'np-section', 'data-section': h.id }, head);
-      if (h.editedBy) wrap.append(el('span', { class: 'todo-meta np-edited' }, `Edited by ${h.editedBy}${h.editedAt ? ` · ${ctx.timeAgo(Date.parse(h.editedAt))}` : ''}`));
+          el('span', { class: 'np-share-label' }, canEditRule ? 'Can edit' : 'View only')))];
+      if (h.editedBy) parts.push(el('span', { class: 'todo-meta np-edited' }, `Edited by ${publicName(h.editedBy) || 'Someone'}${h.editedAt ? ` · ${ctx.timeAgo(Date.parse(h.editedAt))}` : ''}`));
       if (needLogin) {
-        wrap.append(el('div', { class: 'team-notice' },
+        parts.push(el('div', { class: 'team-notice' },
           el('span', {}, 'Log in to edit this section.'),
-          el('button', { type: 'button', class: 'btn primary', onclick: ctx.login }, 'Log in')));
+          el('button', { type: 'button', class: 'btn primary', onclick: () => ctx.login() }, 'Log in')));
       } else if (needName) {
-        wrap.append(el('p', { class: 'muted np-hint' }, 'Type your name above to edit this section.'));
+        parts.push(el('p', { class: 'muted np-hint' }, 'Type your name above to edit this section.'));
+      }
+      if (problem) {
+        parts.push(el('div', { class: 'team-notice np-unsaved' },
+          el('span', {}, `Your last edit isn’t saved: ${problem} The text is still here so you can copy it.`),
+          el('button', { type: 'button', class: 'btn', onclick: () => ctx.discard(h.id) }, 'Discard my edit')));
       }
       if (editable) {
-        const ed = makeEditor({
-          ctx, blocks: s.blocks, allowHeadings: false,
-          onChange: (blocks) => ctx.saveSection(h.id, blocks),
-          doneByName: () => {
-            // Names the visitor who ticks a to-do.
-            return h.share === 'link' ? ctx.user && ctx.user.name : ctx.name;
-          },
-          onFocus: (e) => { active = e; },
-        });
-        editors.push(ed);
-        wrap.append(ed.root);
+        if (view.editor) view.editor.sync(blocks);
+        else view.editor = sectionEditor(view, blocks);
+        parts.push(view.editor.root);
       } else {
-        wrap.append(el('div', { class: 'np-editor np-readonly' },
-          ...(s.blocks.length ? s.blocks.map(staticBlock) : [el('p', { class: 'muted np-hint' }, 'Nothing here yet.')])));
+        view.editor = null;
+        parts.push(el('div', { class: 'np-editor np-readonly' },
+          ...(blocks.length ? blocks.map(staticBlock) : [el('p', { class: 'muted np-hint' }, 'Nothing here yet.')])));
       }
-      return wrap;
+      arrange(view.wrap, parts);
+      return view.wrap;
     };
 
-    const body = secs.map(sectionEl);
-    panel.replaceChildren(el('div', { class: 'notepad' },
-      el('div', { class: 'notepad-head' }, el('h3', {}, 'Shared notes'), el('span', { class: 'muted notepad-sub' }, p.name)),
-      editors.length ? toolbar(ctx, () => active || editors[0], { allowHeadings: false }) : null,
-      nameRow,
-      ...body,
-      el('p', { class: 'notepad-foot muted' }, 'Everyone with this link sees these sections and who changed what. Select a file or folder to see its details.')));
+    const headRow = el('div', { class: 'notepad-head' }, el('h3', {}, 'Shared notes'), el('span', { class: 'muted notepad-sub' }, p.name));
+    const foot = el('p', { class: 'notepad-foot muted' }, 'Everyone with this link sees these sections and who changed what. Select a file or folder to see its details.');
+    const page = el('div', { class: 'notepad' });
+
+    const currentEditor = () => {
+      // Returns the editor the toolbar acts on: the last one used, else the first.
+      const editors = [...views.values()].map((v) => v.editor).filter(Boolean);
+      return editors.includes(active) ? active : editors[0];
+    };
+
+    const update = () => {
+      // Draws every section, reusing what is already on the page.
+      const secs = ctx.sections();
+      [...views.keys()].forEach((id) => { if (!secs.some((s) => s.head.id === id)) views.delete(id); });
+      const body = secs.map(sectionEl);
+      const canEdit = !!currentEditor();
+      if (canEdit && !bar) bar = toolbar(ctx, currentEditor, { allowHeadings: false });
+      const needsName = secs.some((s) => s.head.access === 'edit' && s.head.share === 'anyone');
+      if (needsName && !nameRow) nameRow = nameField();
+      arrange(page, [headRow, canEdit && bar, needsName && nameRow, ...body, foot]);
+    };
+    update();
+    panel.replaceChildren(page);
+    return {
+      projectId: p.id,
+      sync: (_, next = ctx) => {
+        // Shows the newest sections. "next" is a new ctx, for when the visitor logged in or out.
+        ctx = next;
+        update();
+      },
+    };
   };
 
-  return { render, renderShared, cleanHtml, sections, docFrom };
+  return { render, renderShared, cleanHtml, sections, docFrom, sameLines, publicName };
 })();

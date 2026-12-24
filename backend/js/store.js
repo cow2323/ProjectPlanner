@@ -85,6 +85,7 @@ const Store = (() => {
   const RETRY_FIRST = 1000;
   const RETRY_MAX = 30000;
   const INSERT_BATCH = 500;
+  const REV_GAP = 1000; // more than the visitors' edits we could have missed before a project was deleted
   const DELETE_BATCH = 100; // ids travel in the address of the request, which can't be too long
   const STOPPED = Symbol('stopped'); // thrown to end a pass whose session is over
 
@@ -276,14 +277,16 @@ const Store = (() => {
     // Creates the project in the database. Returns true once it is there.
     const { s, pid, known } = pass;
     const p = findProject(pid);
-    const sent = { ...p };
+    // A project brought back by undo continues well past its last revision. Counting from 0 again
+    // would let a visitor's old page pass the revision check later and overwrite newer text.
+    const sent = { ...p, notepadRev: p.notepadRev ? p.notepadRev + REV_GAP : 0 };
     if (wasRefused(known, pid, projectContent(sent))) return false;
     const res = await send(pass, (b) => b.insertProject(sent, s.user), { duplicateOk: true });
     if (res.ok) {
       known.row = pickFields(sent, PROJECT_FIELDS);
       known.notepad = sent.notepadBlocks || [];
       known.tried = [];
-      p.notepadRev = 0; // a new row starts counting again
+      p.notepadRev = Math.max(p.notepadRev || 0, sent.notepadRev);
     } else if (res.duplicate) {
       // An earlier attempt got through. Its fields are sent again, but the notepad is merged as
       // usual, because visitors may have edited it since.
@@ -566,7 +569,10 @@ const Store = (() => {
       const target = pick(e);
       const cur = findProject(id);
       if (!target) {
-        if (cur) projDelete.push(id);
+        if (!cur) continue;
+        projDelete.push(id);
+        // Bringing it back must restore it as it is now: sharing and visitors' edits aren't undo steps.
+        e[side === 'undo' ? 'after' : 'before'] = clone(cur);
       } else if (!cur) {
         projCreate.push({ ...target, updatedAt: now });
       } else {
@@ -807,32 +813,113 @@ const Store = (() => {
       });
   };
 
+  const sameBlock = (a, b) => {
+    // Compares two lines field by field. The database returns fields in another order than we send them.
+    return a === b || [...new Set([...Object.keys(a), ...Object.keys(b)])].every((k) => same(a[k], b[k]));
+  };
+
+  const longestRise = (nums) => {
+    // Finds the longest run of increasing numbers, not necessarily next to each other, and returns
+    // their positions in the list.
+    const ends = []; // ends[n] = position where the best run of n + 1 numbers ends
+    const from = [];
+    nums.forEach((n, i) => {
+      let lo = 0;
+      let hi = ends.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (nums[ends[mid]] < n) lo = mid + 1;
+        else hi = mid;
+      }
+      from[i] = lo ? ends[lo - 1] : -1;
+      ends[lo] = i;
+    });
+    const out = [];
+    for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = from[i]) out.unshift(i);
+    return out;
+  };
+
   const diffBlocks = (beforeArr, afterArr) => {
-    // Which blocks differ between two versions of a page, with their positions.
+    // Which blocks were added, removed, edited or moved between two versions of a page. A block that
+    // only shifted because of changes around it is left out.
     const states = new Map();
     const b = new Map(beforeArr.map((t, i) => [t.id, { t, i }]));
     const a = new Map(afterArr.map((t, i) => [t.id, { t, i }]));
+    const common = afterArr.map((t) => t.id).filter((id) => b.has(id));
+    const unmoved = new Set(longestRise(common.map((id) => b.get(id).i)).map((n) => common[n]));
     for (const id of new Set([...b.keys(), ...a.keys()])) {
       const x = b.get(id);
       const y = a.get(id);
-      if (x && y && same(x.t, y.t) && x.i === y.i) continue;
+      const moved = !unmoved.has(id);
+      if (x && y && !moved && sameBlock(x.t, y.t)) continue;
       states.set(id, {
-        before: x ? x.t : null, beforeIndex: x ? x.i : -1, prevBefore: x ? (beforeArr[x.i - 1] || {}).id || null : null,
-        after: y ? y.t : null, afterIndex: y ? y.i : -1, prevAfter: y ? (afterArr[y.i - 1] || {}).id || null : null,
+        moved,
+        before: x ? x.t : null, beforeIndex: x ? x.i : -1, beforePage: beforeArr,
+        after: y ? y.t : null, afterIndex: y ? y.i : -1, afterPage: afterArr,
       });
     }
     return states;
   };
 
+  const isPrivate = (head) => {
+    // Tells whether lines under this heading (null = above the first heading) are hidden from visitors.
+    return !head || (head.share || 'private') === 'private';
+  };
+
+  const keepUnseenPrivate = (latest, arr, pages) => {
+    // Changes "arr" so that no line hidden from visitors in "latest" becomes visible to them, unless
+    // the person making the change had it, with this text, on one of their "pages". The heading that
+    // hid the line stays a private heading, or the one now above it stays private. Once the person has
+    // the new line on screen, they can make the same change again.
+    const seen = new Map(); // id -> the texts this person had for that line
+    pages.forEach((page) => page.forEach((t) => {
+      if (!seen.has(t.id)) seen.set(t.id, new Set());
+      seen.get(t.id).add(t.html);
+    }));
+    const hiddenBy = new Map(); // id of an unseen private line -> the heading above it in "latest"
+    let head = null;
+    latest.forEach((t) => {
+      if (t.type === 'h') head = t;
+      else if (isPrivate(head) && !(seen.has(t.id) && seen.get(t.id).has(t.html))) hiddenBy.set(t.id, head);
+    });
+    if (!hiddenBy.size) return;
+    head = null;
+    for (let i = 0; i < arr.length; i++) {
+      const t = arr[i];
+      if (t.type === 'h') { head = t; continue; }
+      if (isPrivate(head) || !hiddenBy.has(t.id)) continue;
+      const old = hiddenBy.get(t.id);
+      const at = old ? arr.findIndex((x) => x.id === old.id) : -1;
+      if (old && at < 0) {
+        // The heading was removed: put it back above what is left of its section.
+        let first = latest.findIndex((x) => x.id === old.id) + 1;
+        const rest = new Set();
+        while (first < latest.length && latest[first].type !== 'h') rest.add(latest[first++].id);
+        arr.splice(arr.findIndex((x) => rest.has(x.id)), 0, { ...old });
+      } else if (old && arr[at].type !== 'h') {
+        arr[at] = { ...old, html: arr[at].html }; // it was turned into text: keep it a heading
+      } else {
+        head.share = 'private';
+        delete head.access;
+      }
+      head = null; // look again from the top; each round leaves one more private heading
+      i = -1;
+    }
+  };
+
   const applyBlockStates = (latest, states, side) => {
     // Re-apply recorded block changes onto a (possibly newer) page. side: 'redo' = forwards,
-    // 'undo' = back. Inserts and moves go after the same neighbour as before; edits only touch the
-    // fields this change altered, so other people's edits to the same line survive.
-    let arr = (Array.isArray(latest) ? latest : []).map((t) => ({ ...t }));
+    // 'undo' = back. Added and moved blocks go after the same neighbour as before; edits stay in place
+    // and only touch the fields this change altered, so other people's edits to the same line survive.
+    // Lines other people added stay in their own section, so a private one never becomes shared.
+    const page = Array.isArray(latest) ? latest : [];
+    const arr = page.map((t) => ({ ...t }));
+    const pages = [...new Set([...states.values()].flatMap((st) => [st.beforePage, st.afterPage]))]; // what this change was made on
+    const seen = new Set(pages.flatMap((p) => p.map((t) => t.id)));
     const placed = [];
     for (const [id, st] of states) {
       const target = side === 'undo' ? st.before : st.after;
-      const base = (side === 'undo' ? st.after : st.before) || {};
+      const base = side === 'undo' ? st.after : st.before;
       const cur = arr.findIndex((t) => t.id === id);
       if (!target) {
         if (cur >= 0) arr.splice(cur, 1);
@@ -840,30 +927,34 @@ const Store = (() => {
       }
       let next;
       if (cur < 0) {
+        if (base && sameBlock(base, target)) continue; // only moved here, and deleted by someone else
         next = { ...target };
       } else {
         next = { ...arr[cur] };
-        for (const k of new Set([...Object.keys(base), ...Object.keys(target)])) {
-          if (!same(base[k], target[k])) {
+        for (const k of new Set([...Object.keys(base || {}), ...Object.keys(target)])) {
+          if (!same((base || {})[k], target[k])) {
             if (target[k] === undefined) delete next[k];
             else next[k] = target[k];
           }
         }
+        if (!st.moved || !base) { // "no base": to be added back, but it was never really gone
+          arr[cur] = next;
+          continue;
+        }
         arr.splice(cur, 1);
       }
-      placed.push({ block: next, prev: side === 'undo' ? st.prevBefore : st.prevAfter, index: side === 'undo' ? st.beforeIndex : st.afterIndex });
+      placed.push({ block: next, from: side === 'undo' ? st.beforePage : st.afterPage, index: side === 'undo' ? st.beforeIndex : st.afterIndex });
     }
-    // Put changed blocks back in order of their target index, after their recorded neighbour.
+    // Put added and moved blocks in, in order: each after the closest line above it that still exists.
     placed.sort((x, y) => x.index - y.index);
-    for (const { block, prev, index } of placed) {
-      let at;
-      if (prev === null) at = 0;
-      else {
-        const i = arr.findIndex((t) => t.id === prev);
-        at = i >= 0 ? i + 1 : Math.min(Math.max(index, 0), arr.length);
-      }
+    for (const { block, from, index } of placed) {
+      let at = 0;
+      for (let i = index - 1; i >= 0 && !at; i--) at = arr.findIndex((t) => t.id === from[i].id) + 1;
+      // A heading goes below lines someone else added there, so they stay in the section above it.
+      if (block.type === 'h') while (at < arr.length && arr[at].type !== 'h' && !seen.has(arr[at].id)) at++;
       arr.splice(at, 0, block);
     }
+    keepUnseenPrivate(page, arr, pages);
     return arr;
   };
 
@@ -881,12 +972,18 @@ const Store = (() => {
       const last = undoStack[undoStack.length - 1];
       const now = Date.now();
       if (key && last && last.coalesceKey === key && now - last.time < COALESCE_MS && !redoStack.length) {
-        // Keep the original "before" of each block, take the newest "after".
+        // Keep the original "before" of each block, take the newest "after". Positions always refer to
+        // the pages at the start and the end of the whole step, not to the ones in between.
+        const all = last.notepad.states;
+        const { beforePage } = all.values().next().value;
         for (const [id, st] of states) {
-          const prev = last.notepad.states.get(id);
-          if (prev) Object.assign(prev, { after: st.after, afterIndex: st.afterIndex, prevAfter: st.prevAfter });
-          else last.notepad.states.set(id, st);
+          const prev = all.get(id);
+          const at = beforePage.findIndex((b) => b.id === id);
+          if (prev) Object.assign(prev, { after: st.after, moved: prev.moved || st.moved });
+          else all.set(id, at < 0 ? st : { ...st, beforePage, beforeIndex: at });
         }
+        const place = new Map(after.map((b, i) => [b.id, i]));
+        all.forEach((st) => { if (st.after) Object.assign(st, { afterPage: after, afterIndex: place.get(st.after.id) }); });
         last.time = now;
       } else {
         undoStack.push({ label, notepad: { pid, states }, coalesceKey: key, items: new Map(), projects: new Map(), time: now });

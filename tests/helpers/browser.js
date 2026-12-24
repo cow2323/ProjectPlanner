@@ -15,7 +15,7 @@ const CHROME = [
 export const hasChrome = !!CHROME;
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
-const FAKE = fs.readFileSync(path.join(TESTS, 'helpers/fake-supabase.js'), 'utf8');
+const FAKE = ['clock.js', 'fake-supabase.js'].map((f) => fs.readFileSync(path.join(TESTS, 'helpers', f), 'utf8')).join('\n');
 const sleep = (ms) => {
   // Waits for a number of milliseconds.
   return new Promise((r) => setTimeout(r, ms));
@@ -144,6 +144,19 @@ export const startBrowser = async () => {
         }
         throw new Error(`Timed out waiting for ${fn} ${JSON.stringify(args)}`);
       },
+      skip: (ms) => {
+        // Lets the app live through "ms" at once: typing pauses, retries and polling (see clock.js).
+        return page.eval((n) => clock.skip(n), ms);
+      },
+      async until(fn, ...args) {
+        // Like waitFor, but skips the app's own waiting: 100 ms per look, for up to 2 minutes of app time.
+        for (let i = 0; i < 1200; i++) {
+          const v = await page.eval(fn, ...args);
+          if (v) return v;
+          await page.skip(100);
+        }
+        throw new Error(`Never happened: ${fn} ${JSON.stringify(args)}`);
+      },
       text: (sel) => {
         // Returns the visible text of an element, or null.
         return page.eval((s) => document.querySelector(s)?.innerText ?? null, sel);
@@ -207,13 +220,14 @@ export const startBrowser = async () => {
   };
 };
 
-export const browserSuite = ({ before, after }) => {
-  // describe() helper: one browser for the file; `use(seed, opts, fn)` opens a page and checks it had no script errors.
-  let browser;
-  before(async () => { browser = await startBrowser(); });
-  after(async () => { await browser?.stop(); });
+export const browserSuite = ({ after }) => {
+  // One browser for everything that shares the result, started by the first test that needs it. Call it
+  // at the top of a file. `use(seed, opts, fn)` opens a page and checks it had no script errors.
+  let browser = null;
+  after(async () => { await (await browser?.catch(() => null))?.stop(); });
   return async (seed, opts, fn) => {
-    const page = await browser.open(seed, opts);
+    browser ||= startBrowser();
+    const page = await (await browser).open(seed, opts);
     try {
       await fn(page);
       if (page.errors.length) throw new Error(`Script errors on the page:\n${page.errors.join('\n')}`);

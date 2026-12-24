@@ -35,6 +35,28 @@ test('loads more than 1000 items', async () => {
   assert.equal(new Set(data.items.map((i) => i.id)).size, 2300);
 });
 
+test('loads more than 1000 items that were all created at the same moment', async () => {
+  // Imported and pasted items share one time, so the order between them must be settled some other way.
+  const items = Array.from({ length: 2300 }, (_, i) => ({ id: `i${i}`, project_id: 'p', type: 'file', name: `f${i}`, created_at: '2026-01-01T00:00:00.000Z' }));
+  const { Backend } = loadDataLayer({ projects: [{ id: 'p', name: 'Big' }], items });
+  const ids = (await Backend.fetchAll()).items.map((i) => i.id);
+  assert.equal(ids.length, 2300);
+  assert.equal(new Set(ids).size, 2300, 'some items were loaded twice and others not at all');
+});
+
+test('a failed visitor save says whether it was refused or got no reply', async () => {
+  const section = { projects: [{ id: 'p', name: 'S', share_token: 't', notepad_blocks: [{ id: 'h', type: 'h', share: 'anyone', access: 'view' }] }] };
+  const { Backend, fake } = loadDataLayer(section);
+  const details = async () => {
+    // Returns the details of a save that must fail.
+    const err = await Backend.saveSharedSection('t', 'h', [], 0, 'Bo').then(() => assert.fail('it was saved'), (e) => e);
+    return [err.conflict, err.code, err.status];
+  };
+  assert.deepEqual(await details(), [false, 'P0001', 400]);
+  fake.fail('rpc.save_shared_section');
+  assert.deepEqual(await details(), [false, '', 0]);
+});
+
 test('a dead share link gives null', async () => {
   assert.equal(await loadDataLayer().Backend.fetchShared('nope'), null);
 });

@@ -134,6 +134,11 @@
     toastTimer = setTimeout(() => (t.hidden = true), ms);
   };
 
+  const sleep = (ms) => {
+    // Waits for a number of milliseconds.
+    return new Promise((done) => setTimeout(done, ms));
+  };
+
   const waitForClose = (dlg) => {
     // Waits for a dialog to close and resolves with how it was closed.
     return new Promise((resolve) => {
@@ -158,7 +163,9 @@
 
   const askConfirm = async (title, message, okLabel = 'Delete') => {
     // In-app replacement for window.confirm(), which some browsers/embeds block.
+    // Counts as "no" if another question is already open.
     const dlg = $('#confirmDialog');
+    if (dlg.open) return false;
     $('#confirmTitle').textContent = title;
     $('#confirmMessage').textContent = message;
     $('#confirmOk').textContent = okLabel;
@@ -423,7 +430,7 @@
         el('div', { class: 'summary-name' },
           el('h2', { class: 'summary-title', title: p.name }, p.name),
           editable() ? gearButton() : null,
-          editable() && p.shareToken ? el('span', { class: 'shared-pill', title: 'Anyone with the link can view. Notepad sections marked “can edit” can be edited; some need a login' }, 'Shared') : null),
+          editable() && (p.shareToken || linkSaves.get(p.id)?.on === false) ? el('span', { class: 'shared-pill', title: 'Anyone with the link can view. Notepad sections marked “can edit” can be edited; some need a login' }, 'Shared') : null),
         el('div', { class: 'summary-progress' },
           meter(s.progress, 'meter-lg'),
           el('strong', { class: 'summary-pct' }, `${s.progress}%`))),
@@ -651,10 +658,11 @@
     const panel = $('#details');
     const it = Store.item(ui.selectedId);
     const p = project();
+    notepadView = null;
     if (!it || !p || it.projectId !== p.id) {
       ui.selectedId = null;
-      if (editable() && p) return Notepad.render(panel, p, notepadCtx);
-      if (mode === 'shared' && hasSharedSections(p)) return Notepad.renderShared(panel, p, sharedCtx());
+      if (editable() && p) { notepadView = Notepad.render(panel, p, notepadCtx); return; }
+      if (mode === 'shared' && p && sharedSections().length) { notepadView = Notepad.renderShared(panel, p, sharedCtx()); return; }
       panel.replaceChildren(el('div', { class: 'details-empty' },
         el('h3', {}, 'Nothing selected'),
         el('p', { class: 'muted' }, editable()
@@ -670,14 +678,28 @@
     else renderReadOnlyDetails(panel, it);
   };
 
+  let notepadView = null; // the notepad in the details panel, if that is what it shows
+
+  const updateDetails = () => {
+    // Brings the details panel up to date without disturbing someone typing in it. A notepad takes in
+    // the new lines around the cursor; the form of a file or folder is left alone.
+    const p = project();
+    const typing = $('#details').contains(document.activeElement);
+    if (notepadView && p && p.id === notepadView.projectId && (typing || document.querySelector('dialog[open]'))) {
+      notepadView.sync(p, mode === 'shared' ? sharedCtx() : undefined);
+    } else if (!typing) renderDetails();
+  };
+
   /* ---------- notepad (frontend/js/notepad.js) ---------- */
 
+  const publicName = () => {
+    // Returns the logged-in user's name as others may see it, or '' if there is none.
+    return Notepad.publicName(ui.user && ui.user.name);
+  };
+
   const notepadCtx = {
-    el, toast, timeAgo,
-    userName: () => {
-      // Returns the logged-in user's name, or null.
-      return ui.user ? ui.user.name : null;
-    },
+    el, toast, timeAgo, confirm: askConfirm,
+    userName: publicName,
     openShareDialog: () => {
       // Opens the project's share link dialog.
       return openShareDialog();
@@ -688,95 +710,203 @@
 
   const NAME_KEY = 'projectplanner.tickName'; // name typed by visitors who aren't logged in
   const visitorName = () => {
-    // Returns the name a visitor typed before, else their account name.
-    return localStorage.getItem(NAME_KEY) || (ui.user ? ui.user.name : '');
+    // Returns the name a visitor typed before, else their account name. Never an email address.
+    return Notepad.publicName(localStorage.getItem(NAME_KEY)) || publicName();
   };
-  const hasSharedSections = (p) => {
-    // Tells whether a share-link visitor has any notepad sections to see.
-    return !!p && Notepad.sections(p.sharedNotepad || []).some((sec) => sec.head);
-  };
-  const sectionBlocks = (blocks, headId) => {
-    // Returns the lines under one heading.
-    return (Notepad.sections(blocks || []).find((sec) => sec.head && sec.head.id === headId) || { blocks: [] }).blocks;
+  const sectionIn = (blocks, headId) => {
+    // Finds one section in a list of shared blocks, or undefined if it isn't there.
+    return Notepad.sections(blocks || []).find((sec) => sec.head && sec.head.id === headId);
   };
 
-  const sectionSaves = new Map(); // headId -> { timer, blocks }
-  const sectionBase = new Map();  // headId -> section lines as last saved/loaded
+  // Visitors' edits, kept until the database has confirmed them: headId -> {
+  //   head,     // the section's heading when last seen
+  //   base,     // the section's lines in the database that the edit started from
+  //   blocks,   // the lines with the edit
+  //   sent,     // the value of "blocks" that was sent last
+  //   problem,  // why it can't be saved; null = it will be sent (again) by itself
+  // }
+  const sectionEdits = new Map();
+  let sectionTimer = null;
+  let sectionSending = false;
+  let sectionSends = 0;    // times sending has started, to notice an outdated poll
+  let sectionFailures = 0; // failed attempts in a row
+  const SECTION_GONE = 'That section isn’t shared any more.';
+  const refusal = (reason) => {
+    // Makes the error for an edit that can't be saved, however often it is sent.
+    return Object.assign(new Error(reason), { refused: true });
+  };
+
+  const sharedSections = () => {
+    // Lists the sections to show a visitor, with their own unsaved text in place of the saved lines.
+    // A section that is no longer shared stays, view only, while it holds unsaved text.
+    const secs = Notepad.sections(project()?.sharedNotepad || []).filter((sec) => sec.head)
+      .map((sec) => {
+        const edit = sectionEdits.get(sec.head.id);
+        return edit ? { ...sec, blocks: edit.blocks, problem: edit.problem } : sec;
+      });
+    sectionEdits.forEach((edit, id) => {
+      if (!secs.some((sec) => sec.head.id === id)) secs.push({ head: { ...edit.head, access: 'view' }, blocks: edit.blocks, problem: edit.problem || SECTION_GONE });
+    });
+    return secs;
+  };
 
   const sharedCtx = () => {
     // Builds what the shared notepad view needs: the visitor, their name, and how to log in and save.
     return {
       el, toast, timeAgo,
+      sections: sharedSections,
       user: ui.user,
       name: visitorName(),
       setName: (n) => {
         // Remembers the visitor's name and unlocks the sections that need one.
-        localStorage.setItem(NAME_KEY, n); renderDetails();
+        if (n && !Notepad.publicName(n)) toast('Please type a name, not an email address. Everyone with this link can see it.', 6000);
+        else localStorage.setItem(NAME_KEY, n);
+        retrySections();
+        renderDetails();
       },
       login: () => {
         // Asks the visitor to log in so they can edit.
         return requireLogin('', 'Log in to edit shared notes');
       },
       saveSection: (headId, blocks) => {
-        // Queues a visitor's edit to one section and saves it once typing pauses.
-        const p = project();
-        if (!sectionBase.has(headId)) sectionBase.set(headId, sectionBlocks(p.sharedNotepad, headId));
-        const q = sectionSaves.get(headId) || {};
-        clearTimeout(q.timer);
-        q.blocks = blocks;
-        q.timer = setTimeout(() => flushSection(headId), 600);
-        sectionSaves.set(headId, q);
+        // Keeps a visitor's edit to one section and sends it once typing pauses.
+        const sec = sectionIn(project().sharedNotepad, headId);
+        const edit = sectionEdits.get(headId) || { head: sec.head, base: sec.blocks, sent: null };
+        edit.blocks = blocks;
+        edit.problem = null;
+        sectionEdits.set(headId, edit);
+        planSections(600);
+      },
+      discard: (headId) => {
+        // Drops an edit that can't be saved, at the visitor's request.
+        sectionEdits.delete(headId);
+        renderDetails();
       },
     };
   };
 
-  const flushSection = async (headId) => {
-    // Save a visitor's edits to one section: merge them onto the latest version (so two people
-    // editing at once don't overwrite each other) and retry if someone saved in between.
-    const q = sectionSaves.get(headId);
-    if (!q) return;
-    sectionSaves.delete(headId);
-    const p = project();
-    const base = sectionBase.get(headId) || [];
-    try {
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const d = await Backend.fetchShared(shareToken);
-        if (!d) throw new Error('This link no longer works.');
-        const head = d.project.sharedNotepad.find((b) => b.id === headId);
-        if (!head) throw new Error('That section isn’t shared any more.');
-        const merged = Store.mergeBlocks(base, q.blocks, sectionBlocks(d.project.sharedNotepad, headId));
-        try {
-          const res = await Backend.saveSharedSection(shareToken, headId, merged, d.project.notepadRev,
-            head.share === 'anyone' ? visitorName() : null);
-          sectionBase.set(headId, sectionBlocks(res.blocks, headId));
-          Store.setSharedNotepad(p.id, res.blocks, res.rev);
-          return;
-        } catch (err) {
-          if (!err.conflict) throw err;
-        }
-      }
-      throw new Error('Someone else is editing. Please try again.');
-    } catch (err) {
-      toast(`Couldn’t save your edit: ${err.message || err}`, 6000);
-      await pollNotepad(true);
-      renderDetails();
-    }
+  const sectionsWaiting = () => {
+    // Tells whether any visitor's edit still has to be sent, leaving out those that can't be saved.
+    return [...sectionEdits.values()].some((edit) => !edit.problem);
   };
 
-  const pollNotepad = async (force = false) => {
+  const planSections = (wait) => {
+    // Sends visitors' edits after "wait" ms. While sending this does nothing; that plans the next itself.
+    if (sectionSending) return;
+    clearTimeout(sectionTimer);
+    sectionTimer = setTimeout(sendSections, wait);
+  };
+
+  const retrySections = () => {
+    // Tries again to save edits that were refused, after the visitor's name or login changed.
+    sectionEdits.forEach((edit) => { edit.problem = null; });
+    if (sectionEdits.size) planSections(0);
+  };
+
+  const receiveShared = (blocks, rev) => {
+    // Takes in the latest shared sections: puts unsaved edits on top of them and updates the screen.
+    sectionEdits.forEach((edit, id) => {
+      const sec = sectionIn(blocks, id);
+      if (!sec) {
+        edit.problem = SECTION_GONE;
+        return;
+      }
+      if (edit.problem && (edit.problem === SECTION_GONE || sec.head.share !== edit.head.share || sec.head.access !== edit.head.access)) {
+        edit.problem = null; // the owner changed the sharing, so it may work now
+        planSections(0);
+      }
+      edit.blocks = Store.mergeBlocks(edit.base, edit.blocks, sec.blocks);
+      edit.base = sec.blocks;
+      edit.head = sec.head;
+      if (Notepad.sameLines(edit.blocks, sec.blocks)) sectionEdits.delete(id); // it is in the database
+    });
+    Store.setSharedNotepad(project().id, blocks, rev);
+  };
+
+  const sendSection = async (headId, edit) => {
+    // Saves one section on top of its latest version, so people editing at once keep each other's
+    // changes. Starts over if someone saved in between. Throws if it couldn't be saved.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      edit.sent = edit.blocks;
+      const d = await Backend.fetchShared(shareToken);
+      if (!d) throw refusal('This link no longer works.');
+      const { sharedNotepad, notepadRev } = d.project;
+      receiveShared(sharedNotepad, notepadRev);
+      edit.sent = edit.blocks;
+      const sec = sectionIn(sharedNotepad, headId);
+      if (!sec) throw refusal(SECTION_GONE);
+      if (sectionEdits.get(headId) !== edit) return; // an earlier attempt got through, or it was discarded
+      try {
+        const res = await Backend.saveSharedSection(shareToken, headId, edit.sent, notepadRev,
+          sec.head.share === 'anyone' ? visitorName() : null);
+        edit.base = edit.sent;
+        receiveShared(res.blocks, res.rev); // keeps anything typed meanwhile
+        return;
+      } catch (err) {
+        if (!err.conflict) throw err;
+      }
+    }
+    throw new Error('Someone else is editing.');
+  };
+
+  const isRefused = (err) => {
+    // Tells whether sending an edit again can't help, because the database turned it down. No reply
+    // (status 0), an expired login (401) and anything unrecognised count as temporary.
+    if (err.refused) return true;
+    if (err.status === 401) return false;
+    return /^(22|23|42|P0|PGRST[12])/.test(err.code || '') || [400, 409, 413, 422].includes(err.status);
+  };
+
+  const sendSections = async () => {
+    // Sends every visitor's edit that isn't saved yet, one section at a time, and plans a retry for
+    // those that got no reply. An edit is only forgotten once the database has it.
+    if (sectionSending) return;
+    clearTimeout(sectionTimer);
+    if (!sectionsWaiting()) return;
+    sectionSending = true;
+    sectionSends++;
+    let failed = false;
+    for (const [headId, edit] of [...sectionEdits]) {
+      if (edit.problem) continue;
+      try {
+        await sendSection(headId, edit);
+      } catch (err) {
+        const reason = err.message || String(err);
+        if (isRefused(err)) {
+          if (edit.blocks !== edit.sent) continue; // changed meanwhile, so try the new text
+          edit.problem = reason;
+          toast(`Couldn’t save your edit: ${reason} Your text is still on this page.`, 6000);
+          updateDetails();
+        } else {
+          if (!failed && !sectionFailures) toast(`Couldn’t save your edit yet: ${reason} Trying again. Keep this page open.`, 6000);
+          failed = true;
+        }
+      }
+    }
+    sectionSending = false;
+    sectionFailures = failed ? sectionFailures + 1 : 0;
+    if (sectionsWaiting()) planSections(failed ? Math.min(30000, 1000 * 2 ** (sectionFailures - 1)) : 600);
+  };
+
+  const whenSectionsSaved = async (timeout = 4000) => {
+    // Sends visitors' edits now and waits up to "timeout" ms for them.
+    const start = Date.now();
+    sendSections();
+    while (sectionsWaiting() && Date.now() - start < timeout) await sleep(100);
+  };
+
+  const pollNotepad = async () => {
     // Pick up other people's edits every so often (owner and visitors).
-    if (!force && document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible') return;
     const p = project();
     if (!p) return;
     try {
       if (mode === 'shared' && shareToken) {
-        if (sectionSaves.size) return; // our own edit is about to land; check again next time
+        if (sectionSending) return; // saving loads the latest version too
+        const sends = sectionSends;
         const d = await Backend.fetchShared(shareToken);
-        if (!d || (!force && d.project.notepadRev === p.notepadRev)) return;
-        const editing = $('#details').contains(document.activeElement);
-        if (editing && !force) return; // don't redraw under someone's cursor
-        Notepad.sections(d.project.sharedNotepad).forEach((sec) => { if (sec.head) sectionBase.set(sec.head.id, sec.blocks); });
-        Store.setSharedNotepad(p.id, d.project.sharedNotepad, d.project.notepadRev);
+        if (!d || sends !== sectionSends || d.project.notepadRev === p.notepadRev) return;
+        receiveShared(d.project.sharedNotepad, d.project.notepadRev);
       } else if (mode === 'owner' && p.shareToken && (p.notepadBlocks || []).some((b) => b.type === 'h' && b.share && b.share !== 'private')) {
         const d = await Backend.fetchNotepad(p.id);
         Store.refreshNotepad(p.id, d.blocks, d.rev);
@@ -1011,22 +1141,30 @@
     renderShell();
     renderSummary();
     renderTree();
-    if (!$('#details').contains(document.activeElement)) renderDetails();
+    updateDetails();
   });
 
   Store.onError((err) => toast(`Couldn’t save your change: ${err.message || err}`, 6000));
 
   /* ---------- loading data ---------- */
 
+  let session = 0; // goes up each time an account is loaded or signed out
+
   const loadAccount = async () => {
-    // Loads the signed-in user's projects and shows them, or the load error screen.
+    // Loads the signed-in user's projects and shows them, or the load error screen. Gives up if the
+    // user signs out or switches account meanwhile, so nobody sees someone else's projects.
+    const mine = ++session;
+    const userId = Backend.userId();
+    const outdated = () => mine !== session || Backend.userId() !== userId;
     mode = 'loading';
     renderShell();
     try {
       const data = await Backend.fetchAll();
+      if (outdated()) return;
       Store.reset(data, { writable: true, activeProjectId: ui.activeProjectId });
       mode = 'owner';
     } catch (err) {
+      if (outdated()) return;
       console.error(err);
       Store.reset({}, { writable: false });
       mode = 'loadError';
@@ -1056,13 +1194,27 @@
     renderAll();
   };
 
+  const untilSaved = async (onSlow, isDone = async () => false) => {
+    // Waits until every change is in the database, or until isDone() confirms the one that matters.
+    // Calls onSlow() once if that takes long. Returns false if the user signed out or switched account.
+    const mine = session;
+    await Store.whenSaved();
+    let slow = false;
+    while (mine === session && Store.hasUnsaved()) {
+      if (await isDone().catch(() => false)) break;
+      if (mine === session && !slow) { slow = true; onSlow(); }
+      await sleep(1000);
+    }
+    return mine === session;
+  };
+
   /* ---------- projects saved in this browser before accounts ---------- */
 
   const renderLegacyBanner = () => {
     // Offers to move projects saved in this browser from before accounts existed.
     const banner = $('#legacyBanner');
     const legacy = mode === 'owner' && !sessionStorage.getItem(LEGACY_DISMISSED_KEY) ? Store.readLegacyLocal() : [];
-    banner.hidden = !legacy.length;
+    banner.hidden = !legacy.length || legacyMoving;
     if (!legacy.length) return;
     const names = legacy.map((l) => `“${l.project.name}”`).join(', ');
     $('#legacyText').textContent = legacy.length === 1
@@ -1070,15 +1222,29 @@
       : `${legacy.length} projects (${names}) are saved only in this browser, from before you had an account.`;
   };
 
-  $('#legacyMoveBtn').addEventListener('click', () => {
+  let legacyMoving = false; // blocks a second move, which would copy the projects twice
+
+  $('#legacyMoveBtn').addEventListener('click', async () => {
+    if (legacyMoving) return;
+    legacyMoving = true;
+    $('#legacyBanner').hidden = true;
     const legacy = Store.readLegacyLocal();
     let first = null;
     for (const l of legacy) {
       const p = Store.importProject(l, { activate: false, undoable: false });
       first = first || p;
     }
-    Store.markLegacyMoved();
     if (first) Store.setActiveProject(first.id);
+    toast('Moving your projects…', 5000);
+    const saved = await untilSaved(() => {
+      $('#legacyText').textContent = 'Your projects aren’t all saved to your account yet. They are also still in this browser. Keep this page open while it tries again.';
+      $('#legacyMoveBtn').disabled = true;
+      $('#legacyBanner').hidden = false;
+    });
+    legacyMoving = false;
+    $('#legacyMoveBtn').disabled = false;
+    if (!saved) return renderLegacyBanner(); // signed out: the projects stay in this browser
+    Store.markLegacyMoved();
     $('#legacyBanner').hidden = true;
     toast(`Moved ${legacy.length} project${legacy.length === 1 ? '' : 's'} to your account.`);
   });
@@ -1111,11 +1277,49 @@
     return `${location.origin}${location.pathname}?share=${token}`;
   };
 
-  const renderShareDialog = () => {
-    // Fills the share dialog: create a link, or copy or turn off the existing one.
+  const linkSaves = new Map(); // projectId -> { on }, the latest change to its link, while that isn't saved yet
+
+  const changeLink = async (p, on) => {
+    // Turns a project's share link on or off, and says it is done only once that is really true.
+    const token = on ? Store.setSharing(p.id, true) : p.shareToken;
+    const change = { on };
+    linkSaves.set(p.id, change);
+    if (!on) Store.setSharing(p.id, false);
+    const refresh = (slow = false) => {
+      // Redraws the dialog if it shows this project, and the "Shared" label.
+      renderSummary();
+      if ($('#shareDialog').open && project()?.id === p.id) renderShareDialog(slow);
+    };
+    refresh();
+    const saved = await untilSaved(() => {
+      if (linkSaves.get(p.id) !== change) return;
+      refresh(true);
+      if (!on) toast('The link isn’t turned off yet, so it still works. Trying again. Keep this page open.', 8000);
+    }, async () => !!(await Backend.fetchShared(token)) === on);
+    if (linkSaves.get(p.id) !== change) return; // changed again meanwhile, which reports for itself
+    linkSaves.delete(p.id);
+    if (!saved) return;
+    refresh();
+    if (!on) toast('Link turned off. The old link no longer works.');
+  };
+
+  const renderShareDialog = (slow = false) => {
+    // Fills the share dialog: create a link, or copy or turn off the existing one. While a change to
+    // the link is being saved it says so; "slow" means that is taking longer than usual.
     const p = project();
     const body = $('#shareBody');
     if (!p) return;
+    const saving = linkSaves.get(p.id);
+    if (saving && !saving.on) {
+      body.replaceChildren(
+        el('h3', {}, slow ? 'The link still works' : 'Turning the link off…'),
+        el('p', { class: 'muted', role: 'status' }, slow
+          ? 'The change isn’t saved yet, so people with the link can still open this project. Keep this page open while it tries again. If this doesn’t change, reload the page and try again.'
+          : 'People with the link can open this project until this is saved.'),
+        el('div', { class: 'dialog-actions' },
+          el('button', { type: 'button', class: 'btn', 'data-close': true }, 'Close')));
+      return;
+    }
     if (!p.shareToken) {
       body.replaceChildren(
         el('h3', {}, 'Share this project'),
@@ -1124,19 +1328,22 @@
           el('button', { type: 'button', class: 'btn ghost', 'data-close': true }, 'Cancel'),
           el('button', {
             type: 'button', class: 'btn primary',
-            onclick: () => { Store.setSharing(p.id, true); renderShareDialog(); },
+            onclick: () => changeLink(p, true),
           }, 'Create link')));
       return;
     }
     const url = shareUrl(p.shareToken);
     const input = el('input', { type: 'text', readonly: true, value: url, class: 'share-url', onfocus: (e) => e.target.select() });
-    body.replaceChildren(
+    body.replaceChildren(...[
       el('h3', {}, 'Share this project'),
       el('p', { class: 'muted' }, 'Anyone with this link can view this project. They can edit only notepad sections marked “can edit”, and some of those need a login.'),
+      saving ? el('p', { class: 'muted', role: 'status' }, slow
+        ? 'The link isn’t saved yet, so it doesn’t work yet. Keep this page open while it tries again.'
+        : 'Saving the link… You can copy it as soon as it works.') : null,
       el('div', { class: 'share-row' },
         input,
         el('button', {
-          type: 'button', class: 'btn primary',
+          type: 'button', class: 'btn primary', disabled: !!saving,
           onclick: async (e) => {
             try {
               await navigator.clipboard.writeText(url);
@@ -1151,13 +1358,14 @@
       el('div', { class: 'dialog-actions spread' },
         el('button', {
           type: 'button', class: 'btn danger',
-          onclick: () => {
-            Store.setSharing(p.id, false);
-            renderShareDialog();
-            toast('Link turned off. The old link no longer works.');
-          },
+          onclick: () => changeLink(p, false),
         }, 'Stop sharing'),
-        el('button', { type: 'button', class: 'btn', 'data-close': true }, 'Done')));
+        el('button', { type: 'button', class: 'btn', 'data-close': true }, 'Done'))].filter(Boolean));
+  };
+
+  const hasUnsaved = () => {
+    // Tells whether any change is not known to be saved: the owner's, or a visitor's to shared notes.
+    return Store.hasUnsaved() || sectionEdits.size > 0;
   };
 
   /* ---------- events ---------- */
@@ -1168,7 +1376,12 @@
 
   $('#signOutBtn').addEventListener('click', async () => {
     closeMenu();
-    await Store.whenSaved();
+    const userId = ui.user && ui.user.id;
+    if (hasUnsaved()) toast('Saving your changes…');
+    await Promise.all([Store.whenSaved(), whenSectionsSaved()]);
+    if (hasUnsaved() && !(await askConfirm('Sign out without saving?',
+      'Some of your latest changes couldn’t be saved. If you sign out now, they are lost.', 'Sign out anyway'))) return;
+    if (!ui.user || ui.user.id !== userId) return; // already signed out, for example in another tab
     try {
       await Backend.signOut();
     } catch (err) {
@@ -1347,11 +1560,14 @@
 
   // Send any pending edits before the tab goes away, and warn if they haven't finished.
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') Store.flushAll();
+    if (document.visibilityState !== 'hidden') return;
+    Store.flushAll();
+    sendSections();
   });
   window.addEventListener('beforeunload', (e) => {
-    if (!Store.hasUnsaved()) return;
+    if (!hasUnsaved()) return;
     Store.flushAll();
+    sendSections();
     e.preventDefault();
     e.returnValue = '';
   });
@@ -1369,7 +1585,10 @@
       renderAccount();
 
       if (shareToken) {
-        if (!started) { started = true; openShared(shareToken); } else renderDetails();
+        if (!started) { started = true; openShared(shareToken); } else if ((user && user.id) !== prevId) {
+          retrySections();
+          updateDetails();
+        }
         return;
       }
       if (!started || (user && user.id) !== prevId) {
@@ -1377,6 +1596,7 @@
         if (user) {
           loadAccount();
         } else {
+          session++;
           Store.reset({}, { writable: false });
           mode = 'signedOut';
           $('#legacyBanner').hidden = true;

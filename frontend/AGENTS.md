@@ -19,8 +19,40 @@ contract. You own this folder and [`index.html`](../index.html). Don't edit `bac
   can write to shared sections, so treat it as untrusted.
 - Views to check: setup, signed out, owner, shared link, bad link, load error; light and dark mode.
 
-## Known problems (2026-12-23)
+## Known problems (2026-12-24)
 
-Remove entries as they are fixed.
+Remove entries as they are fixed, and ask the tests agent for a test that keeps each one fixed. Found
+by an agent running the app in headless Chrome with fake data; "by reading" marks what was not run.
+Numbers are kept when entries are removed.
 
-Nothing is listed yet. A check on 2026-12-24 found more; ask the user which to fix.
+### Notepad
+
+9. **Undo doesn't work after Enter or a paste of several lines.** Redrawing (`draw`, `js/notepad.js`)
+   clears the browser's undo history, and the shortcut handler in `js/app.js` ignores app undo in text.
+10. **Pasting several lines scrambles text.** Text after the cursor stays on the first line, and only the
+    first `- ` becomes a bullet.
+11. **The section sharing menu can open off-screen** for a heading near the bottom of the window.
+12. **Enter while composing Japanese, Chinese or Korean** splits the line, and also ends a rename in the
+    tree early. Tested with a simulated event. Fix: ignore keys while `e.isComposing`.
+14. **Lines over 4,000 characters are cut when saved,** with no message.
+15. **A line id containing quotes breaks Backspace and arrow keys on that line,** because ids go into
+    `querySelector` unescaped (`js/notepad.js`). It takes a hand-made request. Fix: `CSS.escape`.
+16. **The to-do button with no cursor in the notepad** adds an empty to-do on every click.
+17. **A "View only" badge's tooltip says people can edit** (`sectionEl` and the `SHARE` hints,
+    `js/notepad.js`).
+
+### Everything else
+
+18. **Typing is slow in large projects:** about 0.2 s per key with 2,000 items, because `renderAll`
+    (`js/app.js`) rebuilds the whole tree each time.
+19. **Keyboard and screen readers:** focus is lost after using a progress chip, choosing an icon, ticking
+    a to-do or pressing Escape in the sharing menu, and arrow keys do nothing in that menu. The tree has
+    no label or `aria-activedescendant`, and the live summary is replaced on every keystroke.
+20. **A network failure on a share link says the link doesn't work** (`openShared`, `js/app.js`), with no
+    way to retry.
+21. **Adding a file while searching** hides it if its name doesn't match the search.
+22. **Signing out leaves traces:** search text stays in the box, hidden elements keep the project and
+    account names until reload, and an open share dialog stays open if sign-out happens in another tab.
+23. **Low contrast:** primary buttons in dark mode (2.85:1) and the "In progress" badge in light mode
+    (2.32:1). The usual minimum is 4.5:1.
+24. **The owner page is about 20 px too wide** on a 375 px phone screen.

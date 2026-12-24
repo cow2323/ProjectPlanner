@@ -88,13 +88,23 @@ const Backend = (() => {
     return data;
   };
 
+  const checkFound = (result, what) => {
+    // Like check(), for an update that asked for the changed rows back. Changing a row that no longer
+    // exists is not an error to the database, so without this the edit would be lost silently.
+    const rows = check(result);
+    if (!rows || !rows.length) {
+      throw Object.assign(new Error(`this ${what} was deleted in another tab or on another device.`), { status: 404, code: 'PGRST116' });
+    }
+  };
+
   const selectAll = async (table) => {
-    // Supabase returns at most 1000 rows per request, so page through big tables.
+    // Supabase returns at most 1000 rows per request, so page through big tables. Imported and pasted
+    // items share a created_at; without the id to settle the order, pages can skip some of them.
     const page = 1000;
     let from = 0;
     const out = [];
     for (;;) {
-      const rows = check(await sb.from(table).select('*').order('created_at').range(from, from + page - 1));
+      const rows = check(await sb.from(table).select('*').order('created_at').order('id').range(from, from + page - 1));
       out.push(...rows);
       if (rows.length < page) return out;
       from += page;
@@ -169,11 +179,12 @@ const Backend = (() => {
     },
 
     async insertProject(p, ownerId) {
-      // Saves a new project, or one brought back by undo. Naming the owner makes the database refuse
-      // it if someone else has logged in meanwhile.
+      // Saves a new project, or one brought back by undo, which keeps counting notepad revisions from
+      // p.notepadRev. Naming the owner makes the database refuse it if someone else has logged in meanwhile.
       check(await sb.from('projects').insert({
         id: p.id, name: p.name, ...(ownerId ? { owner_id: ownerId } : {}),
-        ...(p.shareToken ? { share_token: p.shareToken } : {}), ...notepadCols(p), created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
+        ...(p.shareToken ? { share_token: p.shareToken } : {}), ...notepadCols(p),
+        ...(p.notepadRev ? { notepad_rev: p.notepadRev } : {}), created_at: iso(p.createdAt), updated_at: iso(p.updatedAt),
       }));
     },
 
@@ -202,11 +213,11 @@ const Backend = (() => {
     async saveSharedSection(token, sectionId, blocks, baseRev, name) {
       // A visitor saving one shared section through the share link. The database checks the
       // section's rules (shared, can edit, login or name) and rejects stale revisions with 'conflict'.
-      const { data, error } = await sb.rpc('save_shared_section', {
+      const { data, error, status } = await sb.rpc('save_shared_section', {
         token, section_id: sectionId, new_blocks: blocks, base_rev: baseRev, editor_name: name || null,
       });
       if (error) {
-        const err = new Error(error.message);
+        const err = Object.assign(new Error(error.message), { code: error.code || '', status: error.status || status || 0 }); // status 0 = no reply
         err.conflict = /conflict/i.test(error.message);
         throw err;
       }
@@ -214,8 +225,8 @@ const Backend = (() => {
     },
 
     async updateProject(id, patch) {
-      // Saves changed fields of one project.
-      check(await sb.from('projects').update(patchToRow(patch)).eq('id', id));
+      // Saves changed fields of one project. Rejects if the project is gone.
+      checkFound(await sb.from('projects').update(patchToRow(patch)).eq('id', id).select('id'), 'project');
     },
 
     async deleteProject(id) {
@@ -240,8 +251,8 @@ const Backend = (() => {
     },
 
     async updateItem(id, patch) {
-      // Saves changed fields of one item.
-      check(await sb.from('items').update(patchToRow(patch)).eq('id', id));
+      // Saves changed fields of one item. Rejects if the item is gone.
+      checkFound(await sb.from('items').update(patchToRow(patch)).eq('id', id).select('id'), 'item');
     },
 
     async deleteItems(ids) {

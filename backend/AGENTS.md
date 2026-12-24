@@ -56,6 +56,8 @@ Other browser storage, none of which logout clears:
   arrived anyway, so whatever it touched is sent again, even if the user has undone it since.
 - Rejected by the database (such as a name that is too long): not retried until the user changes that
   value. It stays on screen and counts as unsaved; everything else is still saved.
+- Changing an item or project that was deleted in another tab counts as rejected, so it is reported and
+  stays unsaved instead of vanishing silently.
 - `onError` gets one report per outage or rejection. `err.willRetry` tells which it is.
 - Unsaved changes are kept only in memory. Closing the tab loses them, after a warning.
 - Nothing is sent once the logged-in user differs from the one who loaded the data. `reset()` drops
@@ -69,6 +71,16 @@ if `notepad_rev` has not moved. Conflicts are retried up to 6 times, then like a
 is no limit on the number of lines, because a line missing from a save counts as deleted. Text is cut
 to 4,000 characters per line.
 
+Only lines that were added, removed, edited or moved are applied, not lines that merely shifted, so
+other people's lines stay in their own section. This matters for privacy: a private line must not end up
+under a shared heading. `keepUnseenPrivate()` in `store.js` enforces this for every merge, undo and redo: if
+a change would show visitors a private line, or a new wording of one, that the person making the change
+never had on screen, the heading above it stays a private heading. The rest of the change is applied, and
+the person can repeat it once they have the line.
+
+A project brought back by undo continues 1,000 revisions higher, so a visitor's old
+page can't pass the check.
+
 **Share-link visitors** have no table access when logged out. They use two database functions, both
 of which check the link's token:
 
@@ -76,7 +88,8 @@ of which check the link's token:
   the link can read all of these without logging in, including "People with link" sections. This is
   intended.
 - `save_shared_section` saves one section if it is shared with "can edit". "People with link" sections
-  require login to edit; "Share with anyone" sections require only a typed name.
+  require login to edit; "Share with anyone" sections require only a typed name. The name shown for a
+  logged-in visitor comes from their account, or is "Someone"; it is never their email.
 
 **Sync:** only shared notepads refresh live, by polling every 15 seconds. Everything else needs a
 reload. There is no offline cache.
@@ -85,4 +98,13 @@ reload. There is no offline cache.
 
 Remove entries as they are fixed. UI problems are in [frontend/AGENTS.md](../frontend/AGENTS.md).
 
-None.
+1. **Stored notepads can still hold emails.** `editedBy` and `doneBy` saved before 2026-12-24 may be an
+   email. `shared_notepad()` returns those to visitors as "Someone", but the stored value is unchanged (the
+   user's decision), so the owner's own requests and exports still contain it. Keep the filter in any new
+   function that returns notepad blocks to visitors.
+2. **Two tabs can hide folders.** Moving folder A into B in one tab and B into A in another leaves both,
+   with their contents, unreachable in the app. The data is still in the database and in exports, but
+   import skips it. Fix: refuse such moves in the database (a trigger), and show items without a
+   reachable parent at the top level.
+3. **Deleting a folder also deletes files added to it in another tab** since this one loaded, and undo
+   doesn't bring those back. Needs a decision, such as checking the folder's contents first.

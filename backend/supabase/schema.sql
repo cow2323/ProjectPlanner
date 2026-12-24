@@ -83,6 +83,7 @@ create policy "owners manage items in their projects" on public.items
 
 -- The shared part of a notepad: every heading whose share is 'anyone' or 'link', plus the lines
 -- under it (up to the next heading). Private sections and lines above the first heading are left out.
+-- Names that look like an email address are returned as 'Someone'. The stored notepad keeps them.
 create or replace function public.shared_notepad(blocks jsonb)
 returns jsonb
 language sql
@@ -96,7 +97,12 @@ as $$
   ), h as (
     select ord, blk from b where blk->>'type' = 'h'
   )
-  select coalesce(jsonb_agg(b.blk order by b.ord), '[]'::jsonb)
+  select coalesce(jsonb_agg(
+           case when jsonb_typeof(b.blk) <> 'object' then b.blk
+           else b.blk
+             || case when b.blk->>'editedBy' ~ '\S@\S' then '{"editedBy": "Someone"}'::jsonb else '{}'::jsonb end
+             || case when b.blk->>'doneBy' ~ '\S@\S' then '{"doneBy": "Someone"}'::jsonb else '{}'::jsonb end
+           end order by b.ord), '[]'::jsonb)
   from b join h on h.ord = b.head_ord
   where coalesce(h.blk->>'share', 'private') in ('anyone', 'link');
 $$;
@@ -142,6 +148,7 @@ declare
   old jsonb;
   clean jsonb;
   t text;
+  line_id text;
   old_map jsonb := '{}'::jsonb;
   outside_ids jsonb := '{}'::jsonb;
   seen jsonb := '{}'::jsonb;
@@ -172,9 +179,14 @@ begin
     if auth.uid() is null then
       raise exception 'Log in to edit this section.';
     end if;
-    select coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name',
-                    u.raw_user_meta_data->>'user_name', u.email, 'Someone')
-      into who from auth.users u where u.id = auth.uid();
+    -- Visitors see this name, so never use an email address, even one stored as the account's name.
+    select left(btrim(n.name), 60) into who
+      from auth.users u
+      cross join lateral (values (1, u.raw_user_meta_data->>'full_name'), (2, u.raw_user_meta_data->>'name'),
+                                 (3, u.raw_user_meta_data->>'user_name')) as n(pos, name)
+     where u.id = auth.uid() and btrim(n.name) <> '' and n.name !~ '\S@\S'
+     order by n.pos limit 1;
+    who := coalesce(who, 'Someone');
   else
     who := left(nullif(btrim(coalesce(editor_name, '')), ''), 60);
     if who is null then
@@ -182,7 +194,7 @@ begin
     end if;
   end if;
 
-  if jsonb_typeof(new_blocks) <> 'array' or jsonb_array_length(new_blocks) > 300 then
+  if jsonb_typeof(new_blocks) is distinct from 'array' or jsonb_array_length(new_blocks) > 300 then
     raise exception 'That section is too long.';
   end if;
 
@@ -208,13 +220,14 @@ begin
           if t is null or t not in ('p', 'bullet', 'todo') then
             raise exception 'Only text, lists and to-dos can be added to a shared section.';
           end if;
-          if coalesce(nb->>'id', '') = '' or outside_ids ? (nb->>'id') or seen ? (nb->>'id') then
+          line_id := left(coalesce(nb->>'id', ''), 64); -- cut first, so the checks see the id that is stored
+          if line_id = '' or outside_ids ? line_id or seen ? line_id then
             raise exception 'Invalid line.';
           end if;
-          seen := seen || jsonb_build_object(nb->>'id', true);
-          clean := jsonb_build_object('id', left(nb->>'id', 64), 'type', t, 'html', left(coalesce(nb->>'html', ''), 4000));
+          seen := seen || jsonb_build_object(line_id, true);
+          clean := jsonb_build_object('id', line_id, 'type', t, 'html', left(coalesce(nb->>'html', ''), 4000));
           if t = 'todo' then
-            old := old_map -> (nb->>'id');
+            old := old_map -> line_id;
             if coalesce(nb->'done' = 'true'::jsonb, false) then
               if old is not null and coalesce(old->'done' = 'true'::jsonb, false) then
                 clean := clean || jsonb_build_object('done', true)
