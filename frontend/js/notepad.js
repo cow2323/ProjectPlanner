@@ -13,7 +13,7 @@
  */
 const Notepad = (() => {
   const PLACEHOLDER = {
-    p: 'Write notes… add a heading to start a section you can share',
+    p: 'Write notes…',
     h: 'Section heading',
     bullet: 'List item',
     todo: 'To-do',
@@ -748,9 +748,7 @@ const Notepad = (() => {
     panel.replaceChildren(el('div', { class: 'notepad' },
       el('div', { class: 'notepad-head' }, el('h3', {}, 'Notepad'), el('span', { class: 'muted notepad-sub' }, p.name), counts),
       toolbar(ctx, () => editor, { allowHeadings: true, extra: clearBtn }),
-      editor.root,
-      el('p', { class: 'notepad-foot muted' },
-        'Each heading starts a section; use its 🔒 badge to share it through the project’s share link. Text above the first heading is always private. Shortcuts: “# ” heading, “- ” list, “[] ” to-do.')));
+      editor.root));
     return {
       projectId: p.id,
       sync: (latest) => {
