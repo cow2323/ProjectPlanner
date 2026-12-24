@@ -642,7 +642,7 @@ const Notepad = (() => {
 
   const render = (panel, p, ctx) => {
     // Draws the owner's notepad, first converting old-style notes if there are any. ctx also has
-    // userName(), confirm(title, message, okLabel) and openShareDialog().
+    // userName(), confirm(title, message, okLabel), openShareDialog() and placeMenu(btn, menu, opts).
     const { el } = ctx;
     closeShareMenu();
     const doc = docFrom(p);
@@ -663,7 +663,7 @@ const Notepad = (() => {
     };
 
     const openShareMenu = (b, anchor) => {
-      // Opens the sharing menu for a heading below its badge.
+      // Opens the sharing menu for a heading at its badge.
       closeShareMenu();
       const cur = editor.blocks().find((x) => x.id === b.id) || b;
       const opt = (mode) => {
@@ -692,9 +692,7 @@ const Notepad = (() => {
           el('span', { class: 'muted' }, 'This project has no share link yet.'),
           el('button', { type: 'button', class: 'link-btn inline', onclick: () => { closeShareMenu(); ctx.openShareDialog(); } }, 'Create share link')));
       document.body.append(menuEl);
-      const r = anchor.getBoundingClientRect();
-      menuEl.style.top = `${r.bottom + 6}px`;
-      menuEl.style.left = `${Math.max(8, r.right - menuEl.offsetWidth)}px`;
+      ctx.placeMenu(anchor, menuEl, { alignRight: true });
       menuEl.querySelector('.np-share-opt.on')?.focus();
     };
 

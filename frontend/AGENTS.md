@@ -24,7 +24,11 @@ works only on addresses listed in Google Cloud (see step 5 in `SETUP.md`).
 - Read and change data only through `Store`; use `Backend` only for the members in the contract.
 - Put user text on the page as text nodes. Notepad HTML must go through `Notepad.cleanHtml`: visitors
   can write to shared sections, so treat it as untrusted.
-- Views to check: setup, signed out, owner, shared link, bad link, load error; light and dark mode.
+- Views to check: setup, signed out, owner, shared link, bad link, load error; light and dark mode; 320,
+  375, 768 and 1300 px wide, with no sideways scrolling.
+- Rules for narrow windows and touch screens stay at the end of `styles.css`, so that they win. Don't put
+  anything people need only in a tooltip or on hover.
+- Open popup menus with `placeMenu` (`js/app.js`), which keeps them inside the window.
 
 ## Known problems (2026-12-24)
 
@@ -38,7 +42,6 @@ Numbers are kept when entries are removed.
    clears the browser's undo history, and the shortcut handler in `js/app.js` ignores app undo in text.
 10. **Pasting several lines scrambles text.** Text after the cursor stays on the first line, and only the
     first `- ` becomes a bullet.
-11. **The section sharing menu can open off-screen** for a heading near the bottom of the window.
 12. **Enter while composing Japanese, Chinese or Korean** splits the line, and also ends a rename in the
     tree early. Tested with a simulated event. Fix: ignore keys while `e.isComposing`.
 14. **Lines over 4,000 characters are cut when saved,** with no message.
@@ -62,4 +65,3 @@ Numbers are kept when entries are removed.
     account names until reload, and an open share dialog stays open if sign-out happens in another tab.
 23. **Low contrast:** primary buttons in dark mode (2.85:1) and the "In progress" badge in light mode
     (2.32:1). The usual minimum is 4.5:1.
-24. **The owner page is about 20 px too wide** on a 375 px phone screen.

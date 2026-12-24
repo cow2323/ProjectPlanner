@@ -77,6 +77,7 @@ code { font-family: var(--mono); font-size: .92em; }
 .btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn.danger-solid:hover { filter: brightness(1.07); }
 .confirm-message { white-space: pre-line; }
+.confirm-message, #bulkTarget, .banner > span, .welcome-card { overflow-wrap: anywhere; }
 
 input[type="text"], input[type="search"], input[type="number"], textarea, select {
   font: inherit;
@@ -104,9 +105,10 @@ input[type="range"] { accent-color: var(--accent); width: 100%; }
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
-.brand { font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+.brand { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
 .project-controls { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
 .project-controls select { width: auto; max-width: 260px; font-weight: 550; }
+.project-controls.off { visibility: hidden; }
 .divider { width: 1px; height: 20px; background: var(--line); margin: 0 6px; }
 
 .brand-link { color: inherit; text-decoration: none; }
@@ -213,6 +215,8 @@ body.read-only .owner-only { display: none !important; }
   border-radius: 8px;
   padding: 4px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, .18);
+  max-width: calc(100vw - 16px);
+  overflow-y: auto; /* placeMenu in app.js limits the height to the window */
 }
 .menu-heading { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; padding: 6px 10px 4px; }
 .menu-item {
@@ -271,10 +275,10 @@ body.read-only .owner-only { display: none !important; }
 .tree { flex: 1; overflow: auto; padding: 6px; outline: none; }
 .row {
   display: grid;
-  grid-template-columns: 18px 18px minmax(80px, max-content) minmax(0, 1fr) 90px 42px;
+  grid-template-columns: var(--caret, 18px) 18px minmax(80px, max-content) minmax(0, 1fr) 90px 42px;
   align-items: center;
   gap: 6px;
-  padding: 5px 8px 5px calc(8px + var(--depth) * 18px);
+  padding: 5px 8px 5px calc(8px + var(--depth) * var(--indent, 18px));
   border-radius: 6px;
   cursor: default;
   user-select: none;
@@ -407,15 +411,6 @@ dialog::backdrop { background: rgba(10, 12, 16, .35); }
   border-radius: 8px;
   font-size: 13px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, .2);
-}
-
-/* ---------- narrow screens ---------- */
-
-@media (max-width: 860px) {
-  .layout { grid-template-columns: 1fr; grid-template-rows: minmax(260px, 1fr) auto; }
-  .row { grid-template-columns: 18px 18px minmax(0, 1fr) 60px 38px; }
-  .row-desc { display: none; }
-  .topbar { flex-wrap: wrap; }
 }
 
 /* ---------- file icon picker ---------- */
@@ -561,3 +556,146 @@ button.np-share:hover { background: var(--hover); color: var(--text); }
 .np-readonly { cursor: default; }
 .np-static { cursor: default; }
 .np-hint { font-size: 12px; margin: 2px 0; }
+
+/* ---------- privacy policy and terms (privacy.html, terms.html) ---------- */
+
+.legal { width: 100%; max-width: 720px; margin: 0 auto; padding: 32px 20px 64px; font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.legal h1 { font-size: 26px; }
+.legal h2 { font-size: 17px; margin: 28px 0 8px; }
+.legal p { margin: 8px 0; }
+.legal ul { margin: 8px 0; padding-left: 22px; }
+.legal li { margin: 6px 0; }
+.legal a { color: var(--accent); }
+
+/* ---------- narrow windows, tablets and phones ----------
+   Keep these last, so they win over the rules above. Widths are about space, whatever the device;
+   the touch block at the end is about fingers, whatever the width. */
+
+@media (max-width: 1100px) {
+  /* The file counts go to a second line before the project name is squeezed. */
+  .summary-main { min-width: min(560px, 100%); }
+  .summary-name { max-width: 55%; }
+}
+
+@media (max-width: 860px) {
+  .topbar { flex-wrap: wrap; }
+  .project-controls select { min-width: 60px; }
+  .project-controls .btn { flex: none; }
+
+  /* The page scrolls as a whole. A long tree scrolls inside its panel, so the details stay near. */
+  #workspace { flex: 1 0 auto; }
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .tree { min-height: 120px; max-height: 50vh; max-height: 50dvh; }
+  .details-panel { overflow: visible; }
+  .np-toolbar { top: 0; }
+
+  .row { --indent: 14px; grid-template-columns: var(--caret, 18px) 18px minmax(0, 1fr) 60px 38px; }
+  .row-name { max-width: none; }
+  .row .row-rename { min-width: 0; }
+  .row-desc { display: none; }
+
+  .toast { width: max-content; max-width: calc(100vw - 24px); }
+}
+
+@media (max-width: 640px) {
+  .topbar { gap: 8px 10px; padding: 10px 12px; }
+  .topbar-right { margin-left: auto; }
+  .project-controls.off { display: none; }
+  body:not(.read-only) .project-controls { order: 1; flex-basis: 100%; }
+  .project-controls select { flex: 1; max-width: none; }
+  .project-controls .divider { display: none; }
+  .banner { padding: 8px 12px; }
+
+  .welcome { padding: 16px 12px; }
+  .welcome-card { padding: 24px 20px; }
+  .welcome-actions { flex-wrap: wrap; }
+
+  #workspace { padding: 12px; gap: 12px; }
+  .layout { gap: 12px; }
+  .summary { padding: 12px 14px; }
+  .summary-main { flex: 1 1 100%; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  .summary-name { flex: 1 1 100%; max-width: 100%; }
+  .summary-title { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .summary-progress { flex: 1 1 100%; max-width: none; }
+  .summary-pct { flex: none; min-width: 0; }
+  .summary-stats { flex-wrap: wrap; gap: 4px 16px; }
+
+  .toolbar-group { flex-wrap: wrap; }
+  .toolbar-group:last-child { flex: 1 1 100%; flex-wrap: nowrap; min-width: 0; }
+  .toolbar-group input[type="search"] { flex: 1; width: auto; min-width: 0; }
+  .details-panel { padding: 14px; }
+}
+
+@media (max-width: 480px) {
+  /* The percentage says the same as the bar, and the name needs the room. */
+  .row { --indent: min(12px, 60px / max(var(--depth), 1)); grid-template-columns: var(--caret, 18px) 18px minmax(0, 1fr) 38px; }
+  .row > .meter { display: none; }
+
+  /* Fits the editing buttons on one line, except on the smallest phones. */
+  .tree-toolbar .toolbar-group { gap: 4px; }
+  .tree-toolbar .btn { padding-left: 8px; padding-right: 8px; }
+  .history-btns { gap: 0; margin-right: 2px; padding-right: 4px; }
+  .np-sep { margin: 0 2px; }
+
+  /* A heading's sharing badge goes below its text. */
+  .np-block.np-h { flex-wrap: wrap; }
+  .np-block.np-h .np-body { flex-basis: 100%; }
+  .np-block.np-h .np-share { margin: 0 0 4px 4px; }
+}
+
+@media (max-width: 360px) {
+  .topbar { column-gap: 8px; }
+  .topbar-right { gap: 6px; }
+  .topbar-right .btn { padding-left: 7px; padding-right: 7px; }
+  .np-toolbar { position: static; } /* two lines high here, too much to keep on screen */
+}
+
+/* A phone on its side: wide enough for two columns, but too low to fit them in the window. */
+@media (min-width: 861px) and (max-height: 500px) {
+  #workspace { flex: 1 0 auto; }
+  .layout { flex: none; height: 420px; }
+}
+
+/* Touch screens: bigger targets, and nothing that only appears on hover. */
+@media (hover: none), (pointer: coarse) {
+  .btn, .login-btn { min-height: 44px; }
+  a.btn { display: inline-flex; align-items: center; }
+  .brand-link { display: inline-block; padding: 8px 0; }
+  .icon-btn, .gear, .account-btn { min-width: 44px; min-height: 44px; }
+  .history-btns .icon-btn { min-width: 40px; }
+  .menu-item { padding-top: 11px; padding-bottom: 11px; }
+
+  /* Under 16px, iPhones zoom the page in when a text box gets the cursor. */
+  input[type="text"], input[type="search"], input[type="number"], textarea, select { font-size: 16px; min-height: 44px; }
+  .share-url { font-size: 16px !important; }
+  .np-text { font-size: 16px; }
+  .np-h .np-text { font-size: 18px; }
+
+  .check { min-height: 44px; }
+  .check input { width: 20px; height: 20px; margin: 0; }
+  input[type="range"] { height: 44px; margin: 0; }
+  .chip { min-height: 40px; min-width: 44px; padding: 4px 13px; }
+  .quick { gap: 8px; }
+  .type-grid { gap: 6px; }
+  .type-btn { width: 42px; height: 42px; }
+  .type-btn.type-auto { padding: 0 12px; }
+
+  .row { --caret: 36px; min-height: 44px; padding-top: 0; padding-bottom: 0; }
+  .caret { width: 36px; height: 44px; }
+  .caret-spacer { width: 36px; }
+  .row .row-rename { height: 36px; min-height: 0; margin: 0; }
+
+  .np-tool { min-width: 40px; height: 42px; }
+  .np-text { padding-top: 8px; padding-bottom: 8px; }
+  .np-check { width: 24px; height: 24px; margin-top: 8px; }
+  .np-dot { padding-top: 8px; font-size: 16px; }
+  .todo-remove, .np-block .todo-remove { width: 40px; height: 40px; margin-top: 0; opacity: 1; }
+  .np-share { min-height: 34px; padding-left: 12px; padding-right: 12px; }
+  span.np-share { min-height: 0; } /* a label, not a button */
+  .np-share-private { opacity: 1; }
+  .np-access { flex-wrap: wrap; }
+  .link-btn { min-height: 40px; }
+
+  /* The full path is otherwise only in a tooltip. */
+  .path { white-space: normal; overflow-wrap: anywhere; }
+}

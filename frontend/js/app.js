@@ -184,13 +184,39 @@
 
   let openMenuState = null; // { btn, menu }
 
-  const openMenu = (btn, menu, { alignRight = false } = {}) => {
-    // Opens a dropdown menu under its button, closing any other.
+  let placedMenu = null; // what placeMenu was last called with, to keep that menu at its button
+  const placeMenu = (btn, menu, { alignRight = false } = {}) => {
+    // Puts a visible menu below its button, or above it when there is only room there, and always
+    // inside the window. A menu taller than the window scrolls.
+    placedMenu = { btn, menu, alignRight };
+    const edge = 8; // smallest distance to the edge of the window
+    const gap = 6;
+    const width = document.documentElement.clientWidth;
+    const height = window.innerHeight;
+    menu.style.maxHeight = `${height - 2 * edge}px`;
+    const r = btn.getBoundingClientRect();
+    const lowest = height - edge - menu.offsetHeight;
+    const above = r.top - gap - menu.offsetHeight;
+    const top = r.bottom + gap > lowest && above >= edge ? above : r.bottom + gap;
+    const left = alignRight ? r.right - menu.offsetWidth : r.left;
+    menu.style.top = `${Math.max(edge, Math.min(top, lowest))}px`;
+    menu.style.left = `${Math.max(edge, Math.min(left, width - edge - menu.offsetWidth))}px`;
+  };
+
+  const followButton = (e) => {
+    // Keeps an open menu at its button while the page scrolls or the window changes size.
+    if (!placedMenu) return;
+    const { btn, menu, alignRight } = placedMenu;
+    if (menu.hidden || !menu.isConnected) placedMenu = null;
+    else if (btn.isConnected && e.target !== menu) placeMenu(btn, menu, { alignRight });
+  };
+  document.addEventListener('scroll', followButton, true);
+
+  const openMenu = (btn, menu, opts) => {
+    // Opens a dropdown menu at its button, closing any other.
     closeMenu();
     menu.hidden = false;
-    const r = btn.getBoundingClientRect();
-    menu.style.top = `${r.bottom + 6}px`;
-    menu.style.left = `${alignRight ? Math.max(8, r.right - menu.offsetWidth) : r.left}px`;
+    placeMenu(btn, menu, opts);
     btn.setAttribute('aria-expanded', 'true');
     openMenuState = { btn, menu };
     menu.querySelector('.menu-item')?.focus();
@@ -227,7 +253,7 @@
     if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
     if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
   });
-  window.addEventListener('resize', () => closeMenu());
+  window.addEventListener('resize', (e) => { closeMenu(); followButton(e); }); // the notepad's menu stays open
 
   const gearButton = () => {
     // Builds the project settings button shown next to the project name.
@@ -411,7 +437,7 @@
       renderTree();
       renderDetails();
     }
-    if (focusTree) $('#tree').focus();
+    if (focusTree) $('#tree').focus({ preventScroll: true });
     const row = document.querySelector(`.row[data-id="${id}"]`);
     if (row) row.scrollIntoView({ block: 'nearest' });
   };
@@ -503,7 +529,7 @@
         ? 'You’re viewing a shared project. Some shared notes can be edited; everything else is read-only.'
         : 'You’re viewing a shared project. It’s read-only.';
     }
-    $('#projectControls').style.visibility = showWorkspace ? 'visible' : 'hidden';
+    $('#projectControls').classList.toggle('off', !showWorkspace);
     $('#newProjectBtn').hidden = !(mode === 'owner' || mode === 'signedOut');
     if (showWelcome) renderWelcome();
 
@@ -690,7 +716,7 @@
     } else {
       renderTree();
     }
-    if (focusTree) $('#tree').focus();
+    if (focusTree) $('#tree').focus({ preventScroll: true });
   };
 
   const iconPicker = (it) => {
@@ -792,7 +818,7 @@
   };
 
   const notepadCtx = {
-    el, toast, timeAgo, confirm: askConfirm,
+    el, toast, timeAgo, placeMenu, confirm: askConfirm,
     userName: publicName,
     openShareDialog: () => {
       // Opens the project's share link dialog.
