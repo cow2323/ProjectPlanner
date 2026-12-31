@@ -474,6 +474,8 @@
     const title = $('#welcomeTitle');
     const text = $('#welcomeText');
     const actions = $('#welcomeActions');
+    $('#about').hidden = mode !== 'signedOut'; // the example project and steps
+    $('#welcome').classList.toggle('home', mode === 'signedOut');
     const intro = 'Add the files and folders your project needs, describe what each one is and does, '
       + 'and track how close each is to done. Folder and project progress add up automatically.';
     const createBtns = () => {

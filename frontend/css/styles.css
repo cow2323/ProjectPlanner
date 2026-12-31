@@ -152,6 +152,53 @@ body.read-only .owner-only { display: none !important; }
 .welcome-actions { display: flex; gap: 8px; }
 .welcome-actions a.btn { text-decoration: none; }
 
+/* home page when signed out: intro beside an example project, then the steps */
+.welcome.home {
+  display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 36px 44px; place-items: center stretch;
+  align-content: center; width: 100%; max-width: 1080px; margin: 0 auto; padding: 36px 24px;
+}
+.home .welcome-card { max-width: none; padding: 0; border: 0; background: none; box-shadow: none; }
+.home .blank-project { display: none; }
+.home .welcome-card h2 { font-size: 32px; letter-spacing: -.02em; }
+.home .welcome-card p { font-size: 16px; }
+.tour { display: contents; }
+.demo-defs { position: absolute; }
+.demo { margin: 0; min-width: 0; }
+.demo figcaption { margin-top: 8px; text-align: center; font-size: 12px; color: var(--muted); }
+.demo-window { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgba(16, 24, 40, .1); overflow: hidden; font-size: 13px; }
+.demo-window b { font-weight: 600; }
+.demo-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.demo-head .meter { flex: 1; min-width: 30px; }
+.demo-pill { padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
+.demo-tools { display: flex; align-items: center; gap: 8px; padding: 10px 16px 6px; }
+.demo-tools > span { padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+.demo-tree { padding: 0 8px 10px; }
+.demo-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; }
+.demo-row.in { padding-left: 28px; }
+.demo-row.on { background: var(--accent-soft); }
+.demo-row b { font-weight: 500; white-space: nowrap; }
+.demo-row .meter { flex: none; width: 60px; }
+.demo-icon { flex: none; width: 16px; height: 16px; color: var(--muted); fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+.demo-desc { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.demo-pct { flex: none; width: 34px; text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.demo-pct.s-done { color: var(--done); font-weight: 600; }
+.demo-notes { padding: 12px 16px 14px; border-top: 1px solid var(--line); background: var(--hover); }
+.demo-notes-title { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.demo-todo { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.demo-todo.done { color: var(--muted); text-decoration: line-through; }
+.demo-check { display: grid; place-items: center; flex: none; width: 15px; height: 15px; border: 1px solid var(--none); border-radius: 3px; font-size: 11px; line-height: 1; }
+.done > .demo-check { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+.demo-n { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--text); color: var(--panel); font-style: normal; font-size: 12px; font-weight: 600; }
+.steps, .tour-note { grid-column: 1 / -1; }
+.steps h3 { font-size: 18px; margin-bottom: 14px; }
+.steps ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.steps li { display: flex; flex-direction: column; gap: 6px; padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.steps li b { font-size: 15px; }
+.steps li span { color: var(--muted); }
+.tour-note { max-width: 680px; font-size: 13px; color: var(--muted); }
+.tour-note p { margin: 0 0 8px; }
+.tour-note a { color: var(--accent); }
+
 /* placeholder "empty project" sketch at the top of the welcome card */
 .blank-project {
   border: 1.5px dashed var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 22px;
@@ -585,6 +632,8 @@ body:not(.read-only) #workspace:not([hidden]) ~ .site-footer { display: none; }
 
 @media (max-width: 860px) {
   .topbar { flex-wrap: wrap; }
+  .welcome.home { grid-template-columns: minmax(0, 1fr); }
+  .steps ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .project-controls select { min-width: 60px; }
   .project-controls .btn { flex: none; }
 
@@ -614,6 +663,12 @@ body:not(.read-only) #workspace:not([hidden]) ~ .site-footer { display: none; }
 
   .welcome { padding: 16px 12px; }
   .welcome-card { padding: 24px 20px; }
+  .welcome.home { padding: 24px 16px; gap: 28px; }
+  .home .welcome-card h2 { font-size: 26px; }
+  .demo-row .meter { display: none; }
+  .steps ol { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .steps li { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 12px; padding: 14px; }
+  .steps li span { grid-column: 2; }
   .welcome-actions { flex-wrap: wrap; }
 
   #workspace { padding: 12px; gap: 12px; }
